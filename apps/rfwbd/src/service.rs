@@ -20,21 +20,22 @@ use rfwb_proto::v1::{
     ConfigureSignalGenRequest, ConfigureSignalGenResponse, ConnectDeviceRequest,
     ConnectDeviceResponse, DeviceMarkerAction, DeviceMarkerEntry, DeviceStateEvent, DeviceSummary,
     DisconnectDeviceRequest, DisconnectDeviceResponse, ErrorCode, GetDeviceInfoRequest,
-    GetDeviceInfoResponse, GetDeviceMarkersRequest, GetDeviceMarkersResponse, GetLevelUnitRequest,
-    GetLevelUnitResponse, GetSignalGenStatusRequest, GetSignalGenStatusResponse,
-    GetStreamStatusRequest, GetStreamStatusResponse, GetSweepRequest, GetSweepResponse,
-    InstrumentKind, LevelUnit, ListDevicesResponse, ListPortsRequest, ListPortsResponse,
-    ModulationType, OperatingMode, PingResponse, PixelFormat, PortDescriptor, RawCommandRequest,
-    RawCommandResponse, RpcError, RpcRequest, RpcResponse, ScanRequest, ScanResponse,
-    SetAttenuationRequest, SetAttenuationResponse, SetCalOutputRequest, SetCalOutputResponse,
-    SetDeviceMarkerRequest, SetDeviceMarkerResponse, SetLevelUnitRequest, SetLevelUnitResponse,
-    SetLnaRequest, SetLnaResponse, SetOperatingModeRequest, SetOperatingModeResponse,
-    SetPausedRequest, SetPausedResponse, SetRbwRequest, SetRbwResponse, SetRemoteUiRequest,
-    SetRemoteUiResponse, SetRfOutputRequest, SetRfOutputResponse, SetSweepRequest,
-    SetSweepResponse, SignalGenStatus, StartStreamRequest, StartStreamResponse,
-    StopStreamRequest, StopStreamResponse, StorageDeleteRequest, StorageDeleteResponse,
-    StorageFileEntry, StorageListRequest, StorageListResponse, StorageReadRequest,
-    StorageReadResponse, StreamEvent, StreamStatus, SweepConfig, SweepFrame, TinySaModel,
+    GetDeviceInfoResponse, GetDeviceMarkersRequest, GetDeviceMarkersResponse, GetExtGainRequest,
+    GetExtGainResponse, GetLevelUnitRequest, GetLevelUnitResponse, GetSignalGenStatusRequest,
+    GetSignalGenStatusResponse, GetStreamStatusRequest, GetStreamStatusResponse, GetSweepRequest,
+    GetSweepResponse, InstrumentKind, LevelUnit, ListDevicesResponse, ListPortsRequest,
+    ListPortsResponse, ModulationType, OperatingMode, PingResponse, PixelFormat, PortDescriptor,
+    RawCommandRequest, RawCommandResponse, RpcError, RpcRequest, RpcResponse, ScanRequest,
+    ScanResponse, SetAttenuationRequest, SetAttenuationResponse, SetCalOutputRequest,
+    SetCalOutputResponse, SetDeviceMarkerRequest, SetDeviceMarkerResponse, SetExtGainRequest,
+    SetExtGainResponse, SetLevelUnitRequest, SetLevelUnitResponse, SetLnaRequest, SetLnaResponse,
+    SetOperatingModeRequest, SetOperatingModeResponse, SetPausedRequest, SetPausedResponse,
+    SetRbwRequest, SetRbwResponse, SetRemoteUiRequest, SetRemoteUiResponse, SetRfOutputRequest,
+    SetRfOutputResponse, SetSweepRequest, SetSweepResponse, SignalGenStatus, StartStreamRequest,
+    StartStreamResponse, StopStreamRequest, StopStreamResponse, StorageDeleteRequest,
+    StorageDeleteResponse, StorageFileEntry, StorageListRequest, StorageListResponse,
+    StorageReadRequest, StorageReadResponse, StreamEvent, StreamStatus, SweepConfig, SweepFrame,
+    TinySaModel,
 };
 use rfwb_serial::{discover_ports, open_serial_port, ChibiShell, UsbKindHint};
 use tracing::{info, warn};
@@ -158,8 +159,16 @@ impl WorkbenchService {
     ) -> Result<DeviceSummary, RpcError> {
         let sig = driver.signal_gen_state();
         let unit = driver.active_unit();
-        let summary =
-            summary_from_tinysa(&device_id, &port_path, driver.profile(), false, sig, unit);
+        let ext_gain = driver.ext_gain_db();
+        let summary = summary_from_tinysa(
+            &device_id,
+            &port_path,
+            driver.profile(),
+            false,
+            sig,
+            unit,
+            ext_gain,
+        );
         let mut map = self.sessions.lock().unwrap();
 
         if map.contains_key(&device_id) {
@@ -193,6 +202,7 @@ impl WorkbenchService {
             OperatingMode::SpectrumAnalyzer,
             false,
             map_unit_to_proto(unit),
+            ext_gain,
             "connected",
         );
         Ok(summary)
@@ -241,6 +251,7 @@ impl WorkbenchService {
                     OperatingMode::Unspecified,
                     false,
                     LevelUnit::Unspecified,
+                    0.0,
                     "USB device disconnected (powered off or unplugged)",
                 );
             }
@@ -316,6 +327,7 @@ impl WorkbenchService {
                         "detected stale USB fd after device reset/power-cycle; reopening port"
                     );
                     if let Ok(fresh_drv) = open_physical_tinysa(&session.port_path) {
+                        let ext_gain = fresh_drv.ext_gain_db();
                         *guard = InstrumentDriver::TinySa(fresh_drv);
                         self.publish_device_state(
                             &session.device_id,
@@ -325,6 +337,7 @@ impl WorkbenchService {
                             OperatingMode::SpectrumAnalyzer,
                             false,
                             LevelUnit::Dbm,
+                            ext_gain,
                             "reconnected after USB power-cycle",
                         );
                         let retry_res = match &mut *guard {
@@ -349,6 +362,7 @@ impl WorkbenchService {
                     OperatingMode::Unspecified,
                     false,
                     LevelUnit::Unspecified,
+                    0.0,
                     "USB connection lost (device powered off or unplugged)",
                 );
                 warn!(device_id = %id, port = %port, "USB connection lost; session evicted");
@@ -386,6 +400,7 @@ impl WorkbenchService {
         operating_mode: OperatingMode,
         rf_output_enabled: bool,
         active_unit: LevelUnit,
+        ext_gain_db: f32,
         msg: &str,
     ) {
         let now = now_unix_ms();
@@ -401,6 +416,7 @@ impl WorkbenchService {
                 operating_mode: operating_mode as i32,
                 rf_output_enabled,
                 active_unit: active_unit as i32,
+                ext_gain_db,
             })),
         };
         if let Err(err) = self
@@ -416,6 +432,7 @@ impl WorkbenchService {
         session: &ManagedSession,
         sig: SignalGenState,
         unit: TinySaUnit,
+        ext_gain_db: f32,
         msg: &str,
     ) {
         self.publish_device_state(
@@ -426,6 +443,7 @@ impl WorkbenchService {
             map_mode_to_proto(sig.mode),
             sig.rf_output_enabled,
             map_unit_to_proto(unit),
+            ext_gain_db,
             msg,
         );
     }
@@ -534,6 +552,7 @@ impl WorkbenchService {
             OperatingMode::Unspecified,
             false,
             LevelUnit::Unspecified,
+            0.0,
             "disconnected",
         );
         info!(device_id = %id, "disconnected session");
@@ -557,6 +576,7 @@ impl WorkbenchService {
                         stream_active,
                         drv.signal_gen_state(),
                         drv.active_unit(),
+                        drv.ext_gain_db(),
                     ));
                 }
             }
@@ -569,15 +589,17 @@ impl WorkbenchService {
         &self,
         req: GetDeviceInfoRequest,
     ) -> Result<GetDeviceInfoResponse, RpcError> {
-        let (session, (prof, battery_mv, sig, unit)) =
+        let (session, (prof, battery_mv, sig, unit, ext_gain)) =
             self.with_tinysa(&req.device_id, |drv| {
                 let _ = drv.refresh_profile()?;
                 let battery_mv = drv.battery_mv().unwrap_or(0);
+                let ext = drv.get_ext_gain().unwrap_or_else(|_| drv.ext_gain_db());
                 Ok((
                     drv.profile().clone(),
                     battery_mv,
                     drv.signal_gen_state(),
                     drv.active_unit(),
+                    ext,
                 ))
             })?;
 
@@ -590,6 +612,7 @@ impl WorkbenchService {
                 stream_active,
                 sig,
                 unit,
+                ext_gain,
             )),
             raw_version: prof.raw_version,
             raw_info: prof.raw_info,
@@ -598,9 +621,9 @@ impl WorkbenchService {
     }
 
     fn handle_raw_command(&self, req: RawCommandRequest) -> Result<RawCommandResponse, RpcError> {
-        let (session, (reply, sig, unit)) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, (reply, sig, unit, ext_gain)) = self.with_tinysa(&req.device_id, |drv| {
             let r = drv.raw_command(&req.command)?;
-            Ok((r, drv.signal_gen_state(), drv.active_unit()))
+            Ok((r, drv.signal_gen_state(), drv.active_unit(), drv.ext_gain_db()))
         })?;
         if reply.ui_resumed {
             self.publish_device_state(
@@ -611,6 +634,7 @@ impl WorkbenchService {
                 map_mode_to_proto(sig.mode),
                 sig.rf_output_enabled,
                 map_unit_to_proto(unit),
+                ext_gain,
                 "local UI resumed on device",
             );
         }
@@ -805,11 +829,11 @@ impl WorkbenchService {
     ) -> Result<SetLevelUnitResponse, RpcError> {
         let proto_unit = LevelUnit::try_from(req.unit).unwrap_or(LevelUnit::Unspecified);
         let target = map_proto_to_unit(proto_unit)?;
-        let (session, (applied, sig)) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, (applied, sig, ext_gain)) = self.with_tinysa(&req.device_id, |drv| {
             let u = drv.set_trace_unit(target)?;
-            Ok((u, drv.signal_gen_state()))
+            Ok((u, drv.signal_gen_state(), drv.ext_gain_db()))
         })?;
-        self.publish_session_snapshot(&session, sig, applied, "display unit updated");
+        self.publish_session_snapshot(&session, sig, applied, ext_gain, "display unit updated");
         Ok(SetLevelUnitResponse {
             unit: map_unit_to_proto(applied) as i32,
         })
@@ -823,6 +847,33 @@ impl WorkbenchService {
         Ok(GetLevelUnitResponse {
             unit: map_unit_to_proto(unit) as i32,
         })
+    }
+
+    fn handle_set_ext_gain(&self, req: SetExtGainRequest) -> Result<SetExtGainResponse, RpcError> {
+        let (session, (applied_db, sig, unit)) = self.with_tinysa(&req.device_id, |drv| {
+            let g = drv.set_ext_gain(req.ext_gain_db)?;
+            Ok((g, drv.signal_gen_state(), drv.active_unit()))
+        })?;
+        self.publish_session_snapshot(
+            &session,
+            sig,
+            unit,
+            applied_db,
+            &format!("EXT GAIN set to {applied_db:+.1} dB"),
+        );
+        info!(
+            device_id = %session.device_id,
+            ext_gain_db = applied_db,
+            "updated external gain compensation"
+        );
+        Ok(SetExtGainResponse {
+            ext_gain_db: applied_db,
+        })
+    }
+
+    fn handle_get_ext_gain(&self, req: GetExtGainRequest) -> Result<GetExtGainResponse, RpcError> {
+        let (_session, val) = self.with_tinysa(&req.device_id, |drv| drv.get_ext_gain())?;
+        Ok(GetExtGainResponse { ext_gain_db: val })
     }
 
     fn handle_get_device_markers(
@@ -886,7 +937,7 @@ impl WorkbenchService {
         &self,
         req: StartStreamRequest,
     ) -> Result<StartStreamResponse, RpcError> {
-        let (session, (resolved_start, resolved_stop, resolved_points, sig, unit)) =
+        let (session, (resolved_start, resolved_stop, resolved_points, sig, unit, ext_gain)) =
             self.with_tinysa(&req.device_id, |drv| {
                 if drv.signal_gen_state().rf_output_enabled {
                     return Err(TinySaError::InvalidParameter(
@@ -924,6 +975,7 @@ impl WorkbenchService {
                     points,
                     drv.signal_gen_state(),
                     drv.active_unit(),
+                    drv.ext_gain_db(),
                 ))
             })?;
 
@@ -975,7 +1027,7 @@ impl WorkbenchService {
             })?;
 
         *session.stream.worker.lock().unwrap() = Some(handle);
-        self.publish_session_snapshot(&session, sig, unit, "sweep stream started");
+        self.publish_session_snapshot(&session, sig, unit, ext_gain, "sweep stream started");
         info!(
             device_id = %session.device_id,
             start_hz = resolved_start,
@@ -994,13 +1046,15 @@ impl WorkbenchService {
         let session = self.resolve_session(&req.device_id)?;
         session.stream.stop_and_join();
 
-        let (sig, unit) = {
+        let (sig, unit, ext_gain) = {
             let guard = session.driver.lock().unwrap();
             match &*guard {
-                InstrumentDriver::TinySa(drv) => (drv.signal_gen_state(), drv.active_unit()),
+                InstrumentDriver::TinySa(drv) => {
+                    (drv.signal_gen_state(), drv.active_unit(), drv.ext_gain_db())
+                }
             }
         };
-        self.publish_session_snapshot(&session, sig, unit, "sweep stream stopped");
+        self.publish_session_snapshot(&session, sig, unit, ext_gain, "sweep stream stopped");
         info!(device_id = %session.device_id, "stopped background sweep stream");
 
         Ok(StopStreamResponse {
@@ -1047,11 +1101,12 @@ impl WorkbenchService {
             session.stream.stop_and_join();
         }
 
-        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
-            let s = drv.set_operating_mode(target_mode)?;
-            Ok((s, drv.active_unit()))
-        })?;
-        self.publish_session_snapshot(&session, state, unit, "operating mode changed");
+        let (session, (state, unit, ext_gain)) =
+            self.with_tinysa(&session.device_id, |drv| {
+                let s = drv.set_operating_mode(target_mode)?;
+                Ok((s, drv.active_unit(), drv.ext_gain_db()))
+            })?;
+        self.publish_session_snapshot(&session, state, unit, ext_gain, "operating mode changed");
 
         Ok(SetOperatingModeResponse {
             status: Some(siggen_to_proto(state)),
@@ -1084,11 +1139,18 @@ impl WorkbenchService {
             fm_deviation_hz: req.fm_deviation_hz,
         };
 
-        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
-            let s = drv.configure_signal_gen(update)?;
-            Ok((s, drv.active_unit()))
-        })?;
-        self.publish_session_snapshot(&session, state, unit, "signal generator configured");
+        let (session, (state, unit, ext_gain)) =
+            self.with_tinysa(&session.device_id, |drv| {
+                let s = drv.configure_signal_gen(update)?;
+                Ok((s, drv.active_unit(), drv.ext_gain_db()))
+            })?;
+        self.publish_session_snapshot(
+            &session,
+            state,
+            unit,
+            ext_gain,
+            "signal generator configured",
+        );
 
         Ok(ConfigureSignalGenResponse {
             status: Some(siggen_to_proto(state)),
@@ -1104,16 +1166,17 @@ impl WorkbenchService {
             session.stream.stop_and_join();
         }
 
-        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
-            let s = drv.set_rf_output(req.enabled)?;
-            Ok((s, drv.active_unit()))
-        })?;
+        let (session, (state, unit, ext_gain)) =
+            self.with_tinysa(&session.device_id, |drv| {
+                let s = drv.set_rf_output(req.enabled)?;
+                Ok((s, drv.active_unit(), drv.ext_gain_db()))
+            })?;
         let msg = if state.rf_output_enabled {
             "RF generator output ENABLED"
         } else {
             "RF generator output disabled"
         };
-        self.publish_session_snapshot(&session, state, unit, msg);
+        self.publish_session_snapshot(&session, state, unit, ext_gain, msg);
         info!(
             device_id = %session.device_id,
             rf_output = state.rf_output_enabled,
@@ -1218,6 +1281,7 @@ fn run_sweep_stream_worker(session: Arc<ManagedSession>, publisher: EventPublish
                             operating_mode: OperatingMode::SpectrumAnalyzer as i32,
                             rf_output_enabled: false,
                             active_unit: LevelUnit::Unspecified as i32,
+                            ext_gain_db: 0.0,
                         })),
                     },
                 );
@@ -1304,6 +1368,12 @@ impl RpcHandler for WorkbenchService {
             Some(Command::ClearDeviceMarkers(r)) => self
                 .handle_clear_device_markers(r)
                 .map(RpcResult::ClearDeviceMarkers),
+            Some(Command::SetExtGain(r)) => {
+                self.handle_set_ext_gain(r).map(RpcResult::SetExtGain)
+            }
+            Some(Command::GetExtGain(r)) => {
+                self.handle_get_ext_gain(r).map(RpcResult::GetExtGain)
+            }
             Some(Command::StartStream(r)) => {
                 self.handle_start_stream(r).map(RpcResult::StartStream)
             }
@@ -1349,7 +1419,9 @@ fn open_physical_tinysa(port_path: &str) -> Result<TinySaDriver<Box<dyn IoStream
     shell
         .sync_prompt()
         .map_err(|e| rpc_err(ErrorCode::Io, format!("failed syncing ch> prompt: {e}")))?;
-    TinySaDriver::from_shell(shell).map_err(map_tinysa_err)
+    let mut drv = TinySaDriver::from_shell(shell).map_err(map_tinysa_err)?;
+    let _ = drv.get_ext_gain();
+    Ok(drv)
 }
 
 fn is_usb_disconnect_io_error(err: &TinySaError) -> bool {
@@ -1434,6 +1506,7 @@ fn summary_from_tinysa(
     stream_active: bool,
     sig: SignalGenState,
     unit: TinySaUnit,
+    ext_gain_db: f32,
 ) -> DeviceSummary {
     let model = match prof.kind {
         TinySaKind::Basic => TinySaModel::Basic,
@@ -1453,6 +1526,7 @@ fn summary_from_tinysa(
         rf_output_enabled: sig.rf_output_enabled,
         active_unit: map_unit_to_proto(unit) as i32,
         max_markers: prof.max_markers,
+        ext_gain_db,
     }
 }
 

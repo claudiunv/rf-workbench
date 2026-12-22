@@ -151,6 +151,8 @@ pub struct RfWorkbenchApp {
     atten_auto: bool,
     atten_db: u32,
     rbw_choice: String,
+    ext_gain_db: f32,
+    ext_gain_draft_db: f32,
 
     show_max_hold: bool,
     show_min_hold: bool,
@@ -262,6 +264,8 @@ impl RfWorkbenchApp {
             atten_auto: true,
             atten_db: 0,
             rbw_choice: "auto".into(),
+            ext_gain_db: 0.0,
+            ext_gain_draft_db: 0.0,
 
             show_max_hold: true,
             show_min_hold: false,
@@ -344,6 +348,29 @@ impl RfWorkbenchApp {
         self.ema_levels.clear();
     }
 
+    /// Synchronize local UI `ext_gain_db` and shift the waterfall dynamic range window by `-delta_ext_gain`
+    /// so external attenuators (e.g. `-40 dB`) or preamps (`+20 dB`) keep waterfall contrast aligned.
+    fn sync_local_ext_gain(&mut self, new_ext_gain_db: f32) {
+        let delta = new_ext_gain_db - self.ext_gain_db;
+        if delta.abs() > 0.05 {
+            self.waterfall.min_dbm = (self.waterfall.min_dbm - delta).clamp(-165.0, 95.0);
+            self.waterfall.max_dbm = (self.waterfall.max_dbm - delta)
+                .clamp(self.waterfall.min_dbm + 5.0, 105.0);
+            self.waterfall.mark_dirty();
+        }
+        self.ext_gain_db = new_ext_gain_db;
+        self.ext_gain_draft_db = new_ext_gain_db;
+    }
+
+    fn request_set_ext_gain(&mut self, gain_db: f32) {
+        let clamped = ((gain_db.clamp(-100.0, 100.0)) * 10.0).round() / 10.0;
+        self.ext_gain_draft_db = clamped;
+        self.bridge.send(GuiCommand::SetExtGain {
+            device_id: self.selected_device_id.clone(),
+            ext_gain_db: clamped,
+        });
+    }
+
     fn effective_rbw_hz(&self) -> f64 {
         if let Ok(khz) = self.rbw_choice.parse::<f64>() {
             if khz > 0.0 {
@@ -390,6 +417,7 @@ impl RfWorkbenchApp {
                 self.operating_mode = OperatingMode::try_from(d.operating_mode)
                     .unwrap_or(OperatingMode::SpectrumAnalyzer);
                 self.rf_output_enabled = d.rf_output_enabled;
+                self.sync_local_ext_gain(d.ext_gain_db);
                 if let Ok(lu) = LevelUnit::try_from(d.active_unit) {
                     if lu != LevelUnit::Unspecified {
                         self.display_unit = DisplayUnit::from_proto(lu);
@@ -603,6 +631,9 @@ impl RfWorkbenchApp {
                     {
                         self.stream_active = st.stream_active;
                         self.rf_output_enabled = st.rf_output_enabled;
+                        if st.connected {
+                            self.sync_local_ext_gain(st.ext_gain_db);
+                        }
                         if let Ok(m) = OperatingMode::try_from(st.operating_mode) {
                             if m != OperatingMode::Unspecified {
                                 self.operating_mode = m;
@@ -621,6 +652,22 @@ impl RfWorkbenchApp {
                         }
                         self.set_notice(format!("[{}] {}", st.device_id, st.message));
                     }
+                }
+
+                GuiEvent::ExtGainUpdated(applied_db) => {
+                    self.sync_local_ext_gain(applied_db);
+                    self.reset_trace_holds();
+                    self.set_notice(format!(
+                        "EXT GAIN set to {:+.1} dB ({})",
+                        applied_db,
+                        if applied_db < -0.05 {
+                            format!("{:.1} dB external attenuator", -applied_db)
+                        } else if applied_db > 0.05 {
+                            format!("+{:.1} dB external amplifier", applied_db)
+                        } else {
+                            "direct 0 dB".into()
+                        }
+                    ));
                 }
 
                 GuiEvent::SdFilesListed(files) => {
@@ -861,6 +908,34 @@ impl RfWorkbenchApp {
                     );
                 }
 
+                if self.ext_gain_db.abs() > 0.05 {
+                    let (badge_txt, badge_bg) = if self.ext_gain_db < 0.0 {
+                        (
+                            format!(" EXT GAIN {:+.1} dB (Atten) ", self.ext_gain_db),
+                            Color32::from_rgb(205, 135, 30),
+                        )
+                    } else {
+                        (
+                            format!(" EXT GAIN {:+.1} dB (Amp) ", self.ext_gain_db),
+                            Color32::from_rgb(35, 145, 195),
+                        )
+                    };
+                    ui.label(
+                        RichText::new(badge_txt)
+                            .color(Color32::WHITE)
+                            .background_color(badge_bg)
+                            .monospace()
+                            .strong(),
+                    );
+                    if ui
+                        .small_button("0 dB")
+                        .on_hover_text("Reset EXT GAIN compensation to 0.0 dB")
+                        .clicked()
+                    {
+                        self.request_set_ext_gain(0.0);
+                    }
+                }
+
                 if ui.button("Disconnect").clicked() {
                     self.bridge.send(GuiCommand::DisconnectDevice {
                         device_id: self.selected_device_id.clone(),
@@ -1099,6 +1174,58 @@ impl RfWorkbenchApp {
                     ui.separator();
                     ui.heading("RF Front-End");
 
+                    // External Attenuator / Amplifier Compensation (`EXT GAIN`)
+                    ui.label(
+                        RichText::new(format!(
+                            "EXT GAIN (Active: {:+.1} dB):",
+                            self.ext_gain_db
+                        ))
+                        .strong(),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::DragValue::new(&mut self.ext_gain_draft_db)
+                                .range(-100.0..=100.0)
+                                .speed(0.5)
+                                .fixed_decimals(1)
+                                .suffix(" dB"),
+                        )
+                        .on_hover_text(
+                            "Negative = external attenuator/coupler/loss (e.g. -30 dB); Positive = external LNA/preamp (e.g. +20 dB)",
+                        );
+                        if ui.button("Apply").clicked() {
+                            let val = self.ext_gain_draft_db;
+                            self.request_set_ext_gain(val);
+                        }
+                        if self.ext_gain_db.abs() > 0.05 && ui.small_button("Reset").clicked() {
+                            self.request_set_ext_gain(0.0);
+                        }
+                    });
+                    egui::Grid::new("ext_gain_presets_grid")
+                        .num_columns(5)
+                        .spacing([3.0, 3.0])
+                        .show(ui, |ui| {
+                            for (idx, &preset_db) in
+                                [-50.0_f32, -40.0, -30.0, -20.0, -10.0, -6.0, 0.0, 10.0, 20.0, 30.0]
+                                    .iter()
+                                    .enumerate()
+                            {
+                                let lbl = if preset_db == 0.0 {
+                                    "0dB".to_string()
+                                } else {
+                                    format!("{preset_db:+.0}")
+                                };
+                                let is_cur = (self.ext_gain_db - preset_db).abs() < 0.05;
+                                if ui.selectable_label(is_cur, lbl).clicked() {
+                                    self.request_set_ext_gain(preset_db);
+                                }
+                                if (idx + 1) % 5 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                    ui.add_space(4.0);
+
                     if ui
                         .checkbox(&mut self.lna_enabled, "20 dB Built-in LNA (Ultra)")
                         .changed()
@@ -1302,6 +1429,29 @@ impl RfWorkbenchApp {
                         ))
                         .monospace(),
                     );
+
+                    // Physical SMA Port Input Power check (`peak_dbm + ext_gain_db`; TinySA damage limit is +10 dBm)
+                    let port_in_dbm = peak_dbm + self.ext_gain_db;
+                    if self.ext_gain_db.abs() > 0.05 || port_in_dbm > 0.0 {
+                        ui.separator();
+                        let (port_txt, port_col) = if port_in_dbm >= 6.0 {
+                            (
+                                format!("⚠ SMA Port In: {port_in_dbm:+.1} dBm (MAX +10 dBm!)"),
+                                Color32::from_rgb(255, 85, 85),
+                            )
+                        } else if port_in_dbm >= 0.0 {
+                            (
+                                format!("SMA Port In: {port_in_dbm:+.1} dBm (High)"),
+                                Color32::from_rgb(255, 195, 70),
+                            )
+                        } else {
+                            (
+                                format!("SMA Port In: {port_in_dbm:+.1} dBm"),
+                                Color32::from_rgb(150, 215, 165),
+                            )
+                        };
+                        ui.label(RichText::new(port_txt).color(port_col).monospace());
+                    }
                 } else {
                     ui.label(
                         RichText::new(
@@ -1375,7 +1525,14 @@ impl RfWorkbenchApp {
                 .y_axis_label(y_axis_label);
 
             if !plot_unit.is_linear() {
-                plot = plot.include_y(map_y(-125.0)).include_y(map_y(-10.0));
+                // Shift default logarithmic view window by `-ext_gain_db` so external attenuators
+                // (e.g. -40 dB -> -85..+30 dBm) and preamps (+20 dB -> -145..-30 dBm) fit naturally.
+                let base_lo = -125.0 - (self.ext_gain_db as f64);
+                let mut base_hi = -10.0 - (self.ext_gain_db as f64);
+                if n > 0 && peak_dbm.is_finite() {
+                    base_hi = base_hi.max((peak_dbm as f64) + 5.0);
+                }
+                plot = plot.include_y(map_y(base_lo)).include_y(map_y(base_hi));
             } else {
                 plot = plot.include_y(0.0);
             }
@@ -1503,16 +1660,29 @@ impl RfWorkbenchApp {
                 let mut changed = false;
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.waterfall.min_dbm, -140.0..=-40.0)
+                        egui::Slider::new(&mut self.waterfall.min_dbm, -165.0..=85.0)
                             .text("Floor dBm"),
                     )
                     .changed();
                 changed |= ui
                     .add(
-                        egui::Slider::new(&mut self.waterfall.max_dbm, -100.0..=10.0)
+                        egui::Slider::new(&mut self.waterfall.max_dbm, -140.0..=105.0)
                             .text("Ceil dBm"),
                     )
                     .changed();
+                if n > 0
+                    && floor_dbm.is_finite()
+                    && peak_dbm.is_finite()
+                    && ui
+                        .small_button("Auto-Fit")
+                        .on_hover_text("Fit waterfall color floor/ceiling to current sweep dynamic range")
+                        .clicked()
+                {
+                    self.waterfall.min_dbm = (floor_dbm - 2.0).clamp(-165.0, 95.0);
+                    self.waterfall.max_dbm =
+                        (peak_dbm + 6.0).max(self.waterfall.min_dbm + 15.0).clamp(-140.0, 105.0);
+                    changed = true;
+                }
                 if self.waterfall.max_dbm <= self.waterfall.min_dbm + 5.0 {
                     self.waterfall.max_dbm = self.waterfall.min_dbm + 5.0;
                     changed = true;
@@ -2550,18 +2720,33 @@ impl RfWorkbenchApp {
                     });
                     ui.end_row();
 
-                    ui.label("Output Level:");
-                    ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Slider::new(&mut self.gen_level_dbm, -76.0..=-6.0)
-                                .step_by(0.5)
-                                .suffix(" dBm"),
-                        );
-                        ui.monospace(format!(
-                            "({}, {})",
-                            DisplayUnit::Vrms.format_dbm(self.gen_level_dbm as f64),
-                            DisplayUnit::Dbuv.format_dbm(self.gen_level_dbm as f64)
-                        ));
+                    ui.label("TinySA Port Level:");
+                    ui.vertical(|ui| {
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Slider::new(&mut self.gen_level_dbm, -76.0..=-6.0)
+                                    .step_by(0.5)
+                                    .suffix(" dBm"),
+                            );
+                            ui.monospace(format!(
+                                "({}, {})",
+                                DisplayUnit::Vrms.format_dbm(self.gen_level_dbm as f64),
+                                DisplayUnit::Dbuv.format_dbm(self.gen_level_dbm as f64)
+                            ));
+                        });
+                        if self.ext_gain_db.abs() > 0.05 {
+                            let eff_dbm = (self.gen_level_dbm + self.ext_gain_db) as f64;
+                            ui.label(
+                                RichText::new(format!(
+                                    "Effective Level after EXT GAIN ({:+.1} dB):  {eff_dbm:+.1} dBm  |  {}  |  {}",
+                                    self.ext_gain_db,
+                                    DisplayUnit::Vrms.format_dbm(eff_dbm),
+                                    DisplayUnit::Dbuv.format_dbm(eff_dbm),
+                                ))
+                                .color(Color32::from_rgb(255, 205, 95))
+                                .monospace(),
+                            );
+                        }
                     });
                     ui.end_row();
 

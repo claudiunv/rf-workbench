@@ -177,13 +177,16 @@ pub struct TinySaDriver<S: Read + Write> {
     profile: TinySaProfile,
     siggen: SignalGenState,
     active_unit: TinySaUnit,
+    ext_gain_db: f32,
 }
 
 impl TinySaDriver<Box<dyn SerialPort>> {
     /// Open a physical serial port, synchronize with `ch> `, and probe the TinySA model/firmware.
     pub fn open(port_path: &str) -> Result<Self, TinySaError> {
         let shell = ChibiShell::open(port_path, Duration::from_secs(4))?;
-        Self::from_shell(shell)
+        let mut drv = Self::from_shell(shell)?;
+        let _ = drv.get_ext_gain();
+        Ok(drv)
     }
 }
 
@@ -199,6 +202,7 @@ impl<S: Read + Write> TinySaDriver<S> {
             profile,
             siggen: SignalGenState::default(),
             active_unit: TinySaUnit::Dbm,
+            ext_gain_db: 0.0,
         })
     }
 
@@ -212,6 +216,10 @@ impl<S: Read + Write> TinySaDriver<S> {
 
     pub fn active_unit(&self) -> TinySaUnit {
         self.active_unit
+    }
+
+    pub fn ext_gain_db(&self) -> f32 {
+        self.ext_gain_db
     }
 
     /// Refresh `version` and `info` metadata from the device.
@@ -924,6 +932,58 @@ impl<S: Read + Write> TinySaDriver<S> {
 
         self.get_markers()
     }
+
+    // ========================================================================
+    // External Attenuation / Amplification Compensation (`ext_gain`)
+    // ========================================================================
+
+    /// Query the current external gain/attenuation (`ext_gain`) configured on the TinySA.
+    ///
+    /// Firmware reply format (`sa_cmd.c`):
+    /// ```text
+    /// usage: ext_gain -100.0..+100.0
+    /// -30.0
+    /// ```
+    pub fn get_ext_gain(&mut self) -> Result<f32, TinySaError> {
+        let reply = self.shell.exec_text("ext_gain")?;
+        check_device_status_error(&reply.text)?;
+
+        for line in reply.text.lines().rev() {
+            let trimmed = line.trim().trim_end_matches("dB").trim();
+            if let Ok(val) = trimmed.parse::<f32>() {
+                if (-100.0..=100.0).contains(&val) {
+                    self.ext_gain_db = val;
+                    return Ok(val);
+                }
+            }
+        }
+
+        Ok(self.ext_gain_db)
+    }
+
+    /// Set external gain/attenuation compensation in dB (`ext_gain -100.0..+100.0`).
+    ///
+    /// - **Negative values** (e.g. `-30.0`) compensate an external attenuator, directional coupler,
+    ///   or cable loss (adding `+30.0 dB` to measured spectrum readings inside firmware `perform()`).
+    /// - **Positive values** (e.g. `+20.0`) compensate an external preamp / LNA (subtracting `20.0 dB`
+    ///   from measured spectrum readings while preserving mixer overload protection).
+    pub fn set_ext_gain(&mut self, ext_gain_db: f32) -> Result<f32, TinySaError> {
+        if !ext_gain_db.is_finite() || !(-100.0..=100.0).contains(&ext_gain_db) {
+            return Err(TinySaError::InvalidParameter(format!(
+                "ext_gain {ext_gain_db:.1} dB out of range (-100.0 ..= +100.0 dB)"
+            )));
+        }
+
+        // Round to 0.1 dB resolution matching firmware `%.1f` display and 0.5 dB backup storage.
+        let rounded = (ext_gain_db * 10.0).round() / 10.0;
+        let cmd = format!("ext_gain {rounded:.1}");
+        let reply = self.shell.exec_text(&cmd)?;
+        check_device_status_error(&reply.text)?;
+        // `cmd_ext_gain` is `CMD_RUN_IN_LOAD` and sets `dirty = true`, so settle afterwards.
+        settle_immediate_setter();
+        self.ext_gain_db = rounded;
+        Ok(self.ext_gain_db)
+    }
 }
 
 fn settle_immediate_setter() {
@@ -1227,5 +1287,27 @@ mod tests {
                 "resume",
             ]
         );
+    }
+
+    #[test]
+    fn parses_and_sets_external_gain_compensation() {
+        let mut dev = MockDevice {
+            rx: VecDeque::new(),
+        };
+        dev.push_reply(b"version\r\ntinySA4_v1.4-202\r\nHW Version:V0.4.5.1.1\r\nch> ");
+        dev.push_reply(b"info\r\ntinySA ULTRA ZS405\r\nch> ");
+        dev.push_reply(b"ext_gain\r\nusage: ext_gain -100.0..+100.0\r\n-30.0\r\nch> ");
+        dev.push_reply(b"ext_gain -40.0\r\nch> ");
+
+        let shell = ChibiShell::new(dev, Duration::from_secs(1));
+        let mut driver = TinySaDriver::from_shell(shell).unwrap();
+
+        assert_eq!(driver.get_ext_gain().unwrap(), -30.0);
+        assert_eq!(driver.ext_gain_db(), -30.0);
+
+        assert_eq!(driver.set_ext_gain(-40.0).unwrap(), -40.0);
+        assert_eq!(driver.ext_gain_db(), -40.0);
+        assert!(driver.set_ext_gain(-120.0).is_err());
+        assert!(driver.set_ext_gain(105.0).is_err());
     }
 }

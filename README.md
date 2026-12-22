@@ -85,7 +85,7 @@ Dashboard tabs:
   - **Level Units**: Instant switching across **`dBm`**, **`dBmV`**, **`dBµV`**, **`Vrms`**, **`Vpp`**, **`Watt`**, and **`RAW`** (synchronized to the TinySA's `trace <unit>` setting, including hardware uncalibrated `RAW` detector mode and auto-scaled SI Y-axis labels).
   - **Multiple Markers (`M1`–`M8`)**: Independent `Normal`, `Peak Track`, and `Min Track` markers across `Live` / `Max Hold` / `Min Hold` / `EMA Avg` traces, `Δ` delta reference markers (`ΔHz` & `dBc`), 1 Hz noise density (`dBm/Hz`), double-click-on-plot placement, 1-click **Top 4 / Top 8 Peaks** auto-placement, and **Push to LCD** hardware marker sync.
   - **Automated RF Measurements**: Real-time **Harmonics & THD (%)**, **Channel Power & ACPR (dBc)**, **Occupied Bandwidth (99% OBW)**, **-N dB Passband Width & Loaded Q**, **SNR & Noise Floor**, **Two-Tone OIP3 / IMD3**, **AM Modulation Depth (%)**, and **Phase Noise (dBc/Hz)** with visual plot overlays.
-  - **Waterfall & Controls**: Scrolling color spectrogram, Amateur Radio band presets (`160m`–`2.4G`), LNA/Attenuator/RBW front-end controls, and unit-aware CSV export.
+  - **Waterfall & Controls**: Scrolling color spectrogram (with dynamic range **Auto-Fit**), Amateur Radio band presets (`160m`–`2.4G`), **`EXT GAIN` external attenuator/amplifier compensation (`-100..+100 dB`)** with physical SMA port overload monitoring (`+10 dBm` max), LNA/Attenuator/RBW front-end controls, and unit-aware CSV export.
 - **Signal Generator & CAL**: Mode switcher, carrier frequency step buttons, output level (`-76` to `-6 dBm`), CW/AM/FM modulation, two-step **Arm RF Output** safety interlock + global **SHUT OFF RF OUTPUT** banner, and CAL port reference output (`1`–`30 MHz`).
 - **MicroSD Storage**: Browse files on the TinySA Ultra SD card, preview 16-bit `.bmp` screenshots and `.csv` sweeps directly inside the GUI, download to PC, or delete with confirmation.
 - **Screen Mirror & Console**: Capture the `480×320` TinySA LCD screen to BMP and run interactive `ch> ` commands.
@@ -96,9 +96,11 @@ Dashboard tabs:
 cargo run -p rfwb-cli -- ports
 cargo run -p rfwb-cli -- info
 
-# Display & hardware level units (dBm, dBmV, dBmuV, Vrms, Vpp, Watt, RAW)
-cargo run -p rfwb-cli -- tinysa unit dBmuV
-cargo run -p rfwb-cli -- tinysa scan --start 144M --stop 148M --unit Vrms
+# Display & hardware level units + external attenuator/preamp compensation (EXT GAIN)
+cargo run -p rfwb-cli -- tinysa ext-gain -40
+cargo run -p rfwb-cli -- tinysa unit Watt
+cargo run -p rfwb-cli -- tinysa scan --start 144M --stop 148M --unit Watt
+cargo run -p rfwb-cli -- tinysa ext-gain 0
 
 # Hardware markers (M1..M8 on Ultra) & automated RF measurements
 cargo run -p rfwb-cli -- tinysa marker set 1 peak

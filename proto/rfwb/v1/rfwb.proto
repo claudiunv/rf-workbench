@@ -96,6 +96,7 @@ message DeviceSummary {
   bool rf_output_enabled = 11;
   LevelUnit active_unit = 12;
   uint32 max_markers = 13;
+  float ext_gain_db = 14;
 }
 
 message ListPortsRequest {
@@ -361,6 +362,26 @@ message ClearDeviceMarkersRequest {
 
 message ClearDeviceMarkersResponse {}
 
+// External Attenuation / Amplification Compensation (`ext_gain -100.0..+100.0`)
+// Negative values compensate external attenuators/couplers/cable loss (e.g. -30.0 dB);
+// Positive values compensate external preamps/LNAs (e.g. +20.0 dB).
+message SetExtGainRequest {
+  string device_id = 1;
+  float ext_gain_db = 2;
+}
+
+message SetExtGainResponse {
+  float ext_gain_db = 1;
+}
+
+message GetExtGainRequest {
+  string device_id = 1;
+}
+
+message GetExtGainResponse {
+  float ext_gain_db = 1;
+}
+
 // ============================================================================
 // Continuous Background Sweep Streaming
 // ============================================================================
@@ -510,6 +531,8 @@ message RpcRequest {
     GetDeviceMarkersRequest get_device_markers = 61;
     SetDeviceMarkerRequest set_device_marker = 62;
     ClearDeviceMarkersRequest clear_device_markers = 63;
+    SetExtGainRequest set_ext_gain = 64;
+    GetExtGainRequest get_ext_gain = 65;
 
     // Continuous background sweep streaming
     StartStreamRequest start_stream = 70;
@@ -557,6 +580,8 @@ message RpcResponse {
     GetDeviceMarkersResponse get_device_markers = 61;
     SetDeviceMarkerResponse set_device_marker = 62;
     ClearDeviceMarkersResponse clear_device_markers = 63;
+    SetExtGainResponse set_ext_gain = 64;
+    GetExtGainResponse get_ext_gain = 65;
 
     StartStreamResponse start_stream = 70;
     StopStreamResponse stop_stream = 71;
@@ -594,6 +619,7 @@ message DeviceStateEvent {
   OperatingMode operating_mode = 6;
   bool rf_output_enabled = 7;
   LevelUnit active_unit = 8;
+  float ext_gain_db = 9;
 }
 
 message StreamEvent {

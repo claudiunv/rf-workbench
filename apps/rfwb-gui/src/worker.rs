@@ -20,10 +20,11 @@ use rfwb_proto::v1::{
     GetStreamStatusRequest, GetSweepRequest, InstrumentKind, ListDevicesRequest,
     ListPortsRequest, ModulationType, OperatingMode, PingRequest, PortDescriptor,
     RawCommandRequest, ScanRequest, SetAttenuationRequest, SetCalOutputRequest,
-    SetDeviceMarkerRequest, SetLevelUnitRequest, SetLnaRequest, SetOperatingModeRequest,
-    SetRbwRequest, SetRemoteUiRequest, SetRfOutputRequest, SetSweepRequest, SignalGenStatus,
-    StartStreamRequest, StopStreamRequest, StorageDeleteRequest, StorageFileEntry,
-    StorageListRequest, StorageReadRequest, StreamStatus, SweepConfig, SweepFrame,
+    SetDeviceMarkerRequest, SetExtGainRequest, SetLevelUnitRequest, SetLnaRequest,
+    SetOperatingModeRequest, SetRbwRequest, SetRemoteUiRequest, SetRfOutputRequest,
+    SetSweepRequest, SignalGenStatus, StartStreamRequest, StopStreamRequest, StorageDeleteRequest,
+    StorageFileEntry, StorageListRequest, StorageReadRequest, StreamStatus, SweepConfig,
+    SweepFrame,
 };
 
 #[derive(Debug)]
@@ -82,6 +83,10 @@ pub enum GuiCommand {
     SetLevelUnit {
         device_id: String,
         unit: DisplayUnit,
+    },
+    SetExtGain {
+        device_id: String,
+        ext_gain_db: f32,
     },
     SyncMarkersToDevice {
         device_id: String,
@@ -156,6 +161,7 @@ pub enum GuiEvent {
     SigGenUpdated(SignalGenStatus),
     SweepFrameReceived(SweepFrame),
     DeviceStateReceived(DeviceStateEvent),
+    ExtGainUpdated(f32),
     SdFilesListed(Vec<StorageFileEntry>),
     SdFilePreview {
         filename: String,
@@ -576,6 +582,21 @@ fn execute_gui_cmd(
                     unit.tinysa_trace_word()
                 )),
             );
+        }
+
+        GuiCommand::SetExtGain {
+            device_id,
+            ext_gain_db,
+        } => {
+            if let RpcResult::SetExtGain(resp) = client
+                .call(Command::SetExtGain(SetExtGainRequest {
+                    device_id,
+                    ext_gain_db,
+                }))
+                .map_err(|e| e.to_string())?
+            {
+                send_event(evt_tx, ctx, GuiEvent::ExtGainUpdated(resp.ext_gain_db));
+            }
         }
 
         GuiCommand::SyncMarkersToDevice { device_id, markers } => {

@@ -19,13 +19,13 @@ use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
     ClearDeviceMarkersRequest, ConfigureSignalGenRequest, ConnectDeviceRequest,
     DeviceMarkerAction, DisconnectDeviceRequest, GetDeviceInfoRequest, GetDeviceMarkersRequest,
-    GetLevelUnitRequest, GetSignalGenStatusRequest, GetStreamStatusRequest, GetSweepRequest,
-    InstrumentKind, LevelUnit, ListDevicesRequest, ListPortsRequest, ModulationType,
-    OperatingMode, PingRequest, PixelFormat, RawCommandRequest, ScanRequest,
-    SetAttenuationRequest, SetCalOutputRequest, SetDeviceMarkerRequest, SetLevelUnitRequest,
-    SetLnaRequest, SetOperatingModeRequest, SetPausedRequest, SetRbwRequest, SetRemoteUiRequest,
-    SetRfOutputRequest, SetSweepRequest, SignalGenStatus, StartStreamRequest, StopStreamRequest,
-    StorageDeleteRequest, StorageListRequest, StorageReadRequest,
+    GetExtGainRequest, GetLevelUnitRequest, GetSignalGenStatusRequest, GetStreamStatusRequest,
+    GetSweepRequest, InstrumentKind, LevelUnit, ListDevicesRequest, ListPortsRequest,
+    ModulationType, OperatingMode, PingRequest, PixelFormat, RawCommandRequest, ScanRequest,
+    SetAttenuationRequest, SetCalOutputRequest, SetDeviceMarkerRequest, SetExtGainRequest,
+    SetLevelUnitRequest, SetLnaRequest, SetOperatingModeRequest, SetPausedRequest, SetRbwRequest,
+    SetRemoteUiRequest, SetRfOutputRequest, SetSweepRequest, SignalGenStatus, StartStreamRequest,
+    StopStreamRequest, StorageDeleteRequest, StorageListRequest, StorageReadRequest,
 };
 use rfwb_proto::{topics, DEFAULT_PUB_URL, DEFAULT_RPC_URL};
 
@@ -188,6 +188,16 @@ enum TinySaAction {
 
         #[arg(long)]
         points: Option<u32>,
+    },
+
+    /// Query or set external gain/attenuation compensation in dB (`-100..+100`; negative = external attenuator, positive = external LNA/preamp)
+    ExtGain {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// External gain in dB (e.g. `-30` for a 30 dB attenuator, `+20` for a 20 dB preamp, `0` to clear). Omit to query.
+        #[arg(allow_hyphen_values = true)]
+        gain_db: Option<f32>,
     },
 
     /// Set input attenuator (`auto` or `0..31` dB)
@@ -628,12 +638,13 @@ fn main() -> Result<()> {
                             LevelUnit::try_from(d.active_unit).unwrap_or(LevelUnit::Dbm),
                         );
                         println!(
-                            "{:<10} {:<14} {:<23} FW={}  unit={}  mode={:?}  stream={}  rf_out={}",
+                            "{:<10} {:<14} {:<23} FW={}  unit={}  ext_gain={:+.1}dB  mode={:?}  stream={}  rf_out={}",
                             d.device_id,
                             d.port_path,
                             d.board_name,
                             d.firmware_version,
                             u,
+                            d.ext_gain_db,
                             mode,
                             if d.stream_active { "ON" } else { "off" },
                             if d.rf_output_enabled { "ON" } else { "off" }
@@ -671,6 +682,11 @@ fn main() -> Result<()> {
                     }
                     println!("Mode        : {:?}", mode);
                     println!("Active Unit : {}", u);
+                    println!(
+                        "Ext Gain    : {:+.1} dB ({})",
+                        d.ext_gain_db,
+                        describe_ext_gain(d.ext_gain_db)
+                    );
                     println!("Max Markers : {}", d.max_markers);
                     println!(
                         "RF Output   : {}",
@@ -864,6 +880,37 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
                     }
                 }
                 _ => bail!("provide both --start and --stop to update sweep, or neither to query"),
+            }
+        }
+
+        TinySaAction::ExtGain { id, gain_db } => {
+            let device_id = id.unwrap_or_default();
+            match gain_db {
+                Some(val) => {
+                    if let RpcResult::SetExtGain(resp) =
+                        client.call(Command::SetExtGain(SetExtGainRequest {
+                            device_id,
+                            ext_gain_db: val,
+                        }))?
+                    {
+                        println!(
+                            "EXT GAIN set to {:+.1} dB ({})",
+                            resp.ext_gain_db,
+                            describe_ext_gain(resp.ext_gain_db)
+                        );
+                    }
+                }
+                None => {
+                    if let RpcResult::GetExtGain(resp) =
+                        client.call(Command::GetExtGain(GetExtGainRequest { device_id }))?
+                    {
+                        println!(
+                            "EXT GAIN: {:+.1} dB ({})",
+                            resp.ext_gain_db,
+                            describe_ext_gain(resp.ext_gain_db)
+                        );
+                    }
+                }
             }
         }
 
@@ -1750,10 +1797,11 @@ fn run_monitor(pub_url: &str, topic_prefix: &str, unit: DisplayUnit) -> Result<(
                         LevelUnit::try_from(st.active_unit).unwrap_or(LevelUnit::Dbm),
                     );
                     println!(
-                        "[{topic}] connected={} stream={} unit={} rf_out={} ui_resumed={} msg='{}'",
+                        "[{topic}] connected={} stream={} unit={} ext_gain={:+.1}dB rf_out={} ui_resumed={} msg='{}'",
                         st.connected,
                         st.stream_active,
                         u,
+                        st.ext_gain_db,
                         st.rf_output_enabled,
                         st.ui_resumed,
                         st.message
@@ -1766,4 +1814,14 @@ fn run_monitor(pub_url: &str, topic_prefix: &str, unit: DisplayUnit) -> Result<(
         }
     }
     Ok(())
+}
+
+fn describe_ext_gain(ext_gain_db: f32) -> String {
+    if ext_gain_db < -0.05 {
+        format!("{:.1} dB external attenuator / loss", -ext_gain_db)
+    } else if ext_gain_db > 0.05 {
+        format!("+{:.1} dB external amplifier / LNA", ext_gain_db)
+    } else {
+        "none (0 dB direct)".to_string()
+    }
 }
