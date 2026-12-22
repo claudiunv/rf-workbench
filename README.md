@@ -2,7 +2,7 @@
 
 Modular Amateur Radio & RF instrument control suite (starting with **TinySA Ultra / Basic**, designed to expand to **NanoVNA** and other bench gear) built in **Rust** around **nanomsg NNG** and **Thin-Envelope Protobuf** framing.
 
-Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic NNG sockets (`REQ/REP` + `PUB/SUB`), you can control instruments and subscribe to live RF sweeps simultaneously from the Rust CLI, a future GUI dashboard, or external Python/C++/Go scripts.
+Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic NNG sockets (`REQ/REP` + `PUB/SUB`), you can control instruments and subscribe to live RF sweeps simultaneously from the native Rust GUI (`rfwb-gui`), the CLI (`rfwb`), or external Python/C++/Go scripts.
 
 ---
 
@@ -10,10 +10,10 @@ Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic N
 
 ```text
 [ TinySA Ultra / NanoVNA ]
-         │  USB CDC-ACM (/dev/ttyACM0)
+         │  USB CDC-ACM (/dev/ttyACM*)
          ▼
 ┌─────────────────────────┐
-│     rfwbd (Daemon)      │  Serial mutex, ChibiOS `ch> ` mixed text/binary framing
+│     rfwbd (Daemon)      │  Serial mutex, background sweep streamer, USB reconnects
 └────────┬───────────┬────┘
          │           │
     NNG REP0     NNG PUB0     Default: ipc:///tmp/rfwb-rpc.ipc & ipc:///tmp/rfwb-pub.ipc
@@ -21,20 +21,24 @@ Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic N
          │           │
          ▼           ▼
 ┌────────────┬────────────────┬───────────────────────────┐
-│ rfwb (CLI) │ rfwb-gui (TBD) │ Python / C++ / Go Scripts │
+│ rfwb (CLI) │ rfwb-gui (egui)│ Python / C++ / Go Scripts │
 └────────────┴────────────────┴───────────────────────────┘
 ```
 
 ### Workspace Layout
 
 - `proto/rfwb/v1/rfwb.proto` — Canonical Protobuf v3 schema for all RPC commands and telemetry stream events.
-- `crates/rfwb-proto` — Pure-Rust Protobuf codegen (`prost` + `protox`, no external `protoc` required) + thin binary envelope codecs.
+- `crates/rfwb-proto` — Pure-Rust Protobuf codegen (`prost` + `protox`, no external `protoc` required), thin binary envelope codecs, RF frequency parser/formatter, and 16/24/32-bit BMP codecs.
 - `crates/rfwb-bus` — NNG `REQ/REP` server/client and topic-prefixed `PUB/SUB` broadcaster/subscriber.
 - `crates/rfwb-serial` — USB VID/PID instrument discovery (`0x1781:0x0A44`, `0x0483:0x5740`, `0x04B4:0x0008`) and buffered ChibiOS `ch> ` mixed text/binary shell framing.
-- `crates/driver-tinysa` — TinySA Basic, Ultra, and Ultra+ driver (auto-profiling, sweep/RBW/LNA/attenuator control, `scanraw`, RGB565 screen `capture`, and MicroSD `sd_list` / `sd_read` / `sd_delete`).
-- `crates/driver-nanovna` — NanoVNA driver crate placeholder for Phase 2.
-- `apps/rfwbd` — Hardware bridge daemon.
-- `apps/rfwb-cli` (`rfwb`) — Command-line client communicating with `rfwbd` over NNG.
+- `crates/driver-tinysa` — TinySA Basic, Ultra, and Ultra+ driver:
+  - Spectrum Analyzer controls (`sweep`, `rbw`, `attenuate`, `lna`, `ui`, `scanraw`, RGB565 `capture`)
+  - Signal Generator & CAL controls (`mode`, `output`, CW `frequency`, `level`, `AM`/`FM` modulation, `caloutput`) with firmware-verified settle/pause discipline and RF-off safety transitions
+  - Internal MicroSD storage (`sd_list`, `sd_read`, `sd_delete`)
+- `crates/driver-nanovna` — NanoVNA driver crate placeholder for next phase.
+- `apps/rfwbd` — Hardware bridge daemon with per-device continuous background sweep streaming.
+- `apps/rfwb-cli` (`rfwb`) — Command-line client over NNG.
+- `apps/rfwb-gui` (`rfwb-gui`) — Native Rust desktop dashboard (`eframe` / `egui` / `egui_plot`) over NNG.
 
 ---
 
@@ -63,7 +67,7 @@ cargo test
 cargo build --release
 ```
 
-### 2. Start the Daemon
+### 2. Start the Daemon (`rfwbd`)
 ```bash
 # Local IPC (auto-connects if a TinySA is plugged in):
 cargo run -p rfwbd -- --auto-connect
@@ -72,31 +76,37 @@ cargo run -p rfwbd -- --auto-connect
 cargo run -p rfwbd -- --rpc-url tcp://0.0.0.0:5555 --pub-url tcp://0.0.0.0:5556 --auto-connect
 ```
 
-### 3. Control & Read TinySA Ultra Storage with `rfwb`
+### 3. Launch the Native GUI Dashboard (`rfwb-gui`)
 ```bash
-# Discover USB ports & connect
+cargo run -p rfwb-gui
+```
+Dashboard tabs:
+- **Spectrum & Waterfall**: Live NNG `PUB/SUB` trace plotting (`egui_plot`), Max/Min Hold, EMA smoothing, Peak Marker, scrolling color waterfall spectrogram, Amateur Radio band presets (`160m`–`2.4G`), LNA/Attenuator/RBW front-end controls, and CSV trace export.
+- **Signal Generator & CAL**: Mode switcher, carrier frequency step buttons, output level (`-76` to `-6 dBm`), CW/AM/FM modulation, two-step **Arm RF Output** safety interlock + global **SHUT OFF RF OUTPUT** banner, and CAL port reference output (`1`–`30 MHz`).
+- **MicroSD Storage**: Browse files on the TinySA Ultra SD card, preview 16-bit `.bmp` screenshots and `.csv` sweeps directly inside the GUI, download to PC, or delete with confirmation.
+- **Screen Mirror & Console**: Capture the `480×320` TinySA LCD screen to BMP and run interactive `ch> ` commands.
+
+### 4. CLI Usage (`rfwb`)
+```bash
+# Device discovery & health
 cargo run -p rfwb-cli -- ports
-cargo run -p rfwb-cli -- connect
 cargo run -p rfwb-cli -- info
+
+# Continuous background sweep streaming + live monitor
+cargo run -p rfwb-cli -- tinysa stream start --start 144M --stop 148M --points 450
+cargo run -p rfwb-cli -- tinysa stream status
+cargo run -p rfwb-cli -- monitor
+cargo run -p rfwb-cli -- tinysa stream stop
+
+# Signal Generator & CAL port (RF output defaults OFF until explicitly enabled)
+cargo run -p rfwb-cli -- tinysa gen config --freq 145.5M --level -35 --mod fm --mod-freq 1000 --fm-dev 3000
+cargo run -p rfwb-cli -- tinysa gen output on
+cargo run -p rfwb-cli -- tinysa gen output off
+cargo run -p rfwb-cli -- tinysa mode sa
+cargo run -p rfwb-cli -- tinysa cal 10
+cargo run -p rfwb-cli -- tinysa cal off
 
 # Internal MicroSD card operations (TinySA Ultra)
 cargo run -p rfwb-cli -- sd ls
-cargo run -p rfwb-cli -- sd ls "*.bmp"
-cargo run -p rfwb-cli -- sd pull -- "-0.bmp" screenshot_0.bmp
-cargo run -p rfwb-cli -- sd rm -- "-0.bmp"
-
-# RF sweep control & fast binary scanraw (2m Amateur band example)
-cargo run -p rfwb-cli -- tinysa sweep --start 144M --stop 148M --points 450
-cargo run -p rfwb-cli -- tinysa lna on
-cargo run -p rfwb-cli -- tinysa rbw 10
-cargo run -p rfwb-cli -- tinysa scan --start 144M --stop 148M --points 900 --csv band_2m.csv
-
-# Capture live LCD screen to a 24-bit BMP image
-cargo run -p rfwb-cli -- tinysa capture screen.bmp
-
-# Run any raw TinySA console command
-cargo run -p rfwb-cli -- cmd help
-
-# Monitor live NNG PUB/SUB sweeps & device events in another terminal
-cargo run -p rfwb-cli -- monitor
+cargo run -p rfwb-cli -- sd pull 145_2_TYT.bmp ./145_2_TYT.bmp
 ```

@@ -1,4 +1,6 @@
 /target
+/sd_downloads/
+/sweeps/
 **/*.rs.bk
 *.ipc
 *.bmp

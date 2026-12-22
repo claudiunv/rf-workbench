@@ -48,7 +48,7 @@ fn main() -> Result<()> {
     let rpc_server = RpcServer::bind(&args.rpc_url)
         .with_context(|| format!("failed binding NNG REP0 socket on {}", args.rpc_url))?;
 
-    let service = WorkbenchService::new(publisher, args.auto_connect);
+    let service = Arc::new(WorkbenchService::new(publisher, args.auto_connect));
 
     info!(
         rpc_url = %args.rpc_url,
@@ -57,16 +57,22 @@ fn main() -> Result<()> {
     );
 
     if args.auto_connect {
-        match service.connect_first_available() {
-            Ok(Some(dev)) => info!(
-                device_id = %dev.device_id,
-                port = %dev.port_path,
-                board = %dev.board_name,
-                "auto-connected instrument"
-            ),
-            Ok(None) => info!("--auto-connect: no matching USB RF instruments currently attached"),
-            Err(err) => warn!("--auto-connect failed: {}", err.message),
-        }
+        let svc_probe = service.clone();
+        std::thread::Builder::new()
+            .name("rfwbd-autoconnect".into())
+            .spawn(move || match svc_probe.connect_first_available() {
+                Ok(Some(dev)) => info!(
+                    device_id = %dev.device_id,
+                    port = %dev.port_path,
+                    board = %dev.board_name,
+                    "auto-connected instrument"
+                ),
+                Ok(None) => {
+                    info!("--auto-connect: no matching USB RF instruments currently attached")
+                }
+                Err(err) => warn!("--auto-connect initial probe failed: {}", err.message),
+            })
+            .context("failed spawning auto-connect thread")?;
     }
 
     let shutdown = Arc::new(AtomicBool::new(false));
@@ -77,7 +83,8 @@ fn main() -> Result<()> {
     })
     .context("failed installing Ctrl-C handler")?;
 
-    rpc_server.serve(&service, &shutdown)?;
+    rpc_server.serve(service.as_ref(), &shutdown)?;
+    service.shutdown();
 
     cleanup_stale_ipc(&args.rpc_url);
     cleanup_stale_ipc(&args.pub_url);

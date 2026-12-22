@@ -8,10 +8,11 @@ members = [
     "crates/driver-nanovna",
     "apps/rfwbd",
     "apps/rfwb-cli",
+    "apps/rfwb-gui",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 authors = ["RF Workbench Contributors"]
@@ -27,6 +28,9 @@ anyhow = "1"
 bytes = "1"
 clap = { version = "4", features = ["derive", "env"] }
 ctrlc = "3"
+eframe = "0.31"
+egui = "0.31"
+egui_plot = "0.31"
 nng = "1.0"
 prost = "0.13"
 prost-build = "0.13"

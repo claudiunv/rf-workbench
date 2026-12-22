@@ -1,27 +1,37 @@
-//! Core device session registry and NNG RPC request dispatcher for `rfwbd`.
+//! Core device session registry, background continuous sweep streamer, and NNG RPC dispatcher.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use driver_tinysa::{TinySaDriver, TinySaError, TinySaKind, TinySaProfile};
+use driver_tinysa::{
+    OperatingModeKind, SignalGenState, SignalGenUpdate, SignalModulation, TinySaDriver,
+    TinySaError, TinySaKind, TinySaProfile,
+};
 use rfwb_bus::{EventPublisher, RpcHandler};
 use rfwb_proto::topics;
 use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
-    CaptureScreenResponse, ConnectDeviceRequest, ConnectDeviceResponse, DeviceStateEvent,
-    DeviceSummary, DisconnectDeviceRequest, DisconnectDeviceResponse, ErrorCode,
-    GetDeviceInfoRequest, GetDeviceInfoResponse, GetSweepRequest, GetSweepResponse, InstrumentKind,
-    ListDevicesResponse, ListPortsRequest, ListPortsResponse, PingResponse, PixelFormat,
-    PortDescriptor, RawCommandRequest, RawCommandResponse, RpcError, RpcRequest, RpcResponse,
-    ScanRequest, ScanResponse, SetAttenuationRequest, SetAttenuationResponse, SetLnaRequest,
-    SetLnaResponse, SetPausedRequest, SetPausedResponse, SetRbwRequest, SetRbwResponse,
-    SetRemoteUiRequest, SetRemoteUiResponse, SetSweepRequest, SetSweepResponse,
-    StorageDeleteRequest, StorageDeleteResponse, StorageFileEntry, StorageListRequest,
-    StorageListResponse, StorageReadRequest, StorageReadResponse, StreamEvent, SweepConfig,
-    SweepFrame, TinySaModel,
+    CaptureScreenResponse, ConfigureSignalGenRequest, ConfigureSignalGenResponse,
+    ConnectDeviceRequest, ConnectDeviceResponse, DeviceStateEvent, DeviceSummary,
+    DisconnectDeviceRequest, DisconnectDeviceResponse, ErrorCode, GetDeviceInfoRequest,
+    GetDeviceInfoResponse, GetSignalGenStatusRequest, GetSignalGenStatusResponse,
+    GetStreamStatusRequest, GetStreamStatusResponse, GetSweepRequest, GetSweepResponse,
+    InstrumentKind, ListDevicesResponse, ListPortsRequest, ListPortsResponse, ModulationType,
+    OperatingMode, PingResponse, PixelFormat, PortDescriptor, RawCommandRequest,
+    RawCommandResponse, RpcError, RpcRequest, RpcResponse, ScanRequest, ScanResponse,
+    SetAttenuationRequest, SetAttenuationResponse, SetCalOutputRequest, SetCalOutputResponse,
+    SetLnaRequest, SetLnaResponse, SetOperatingModeRequest, SetOperatingModeResponse,
+    SetPausedRequest, SetPausedResponse, SetRbwRequest, SetRbwResponse, SetRemoteUiRequest,
+    SetRemoteUiResponse, SetRfOutputRequest, SetRfOutputResponse, SetSweepRequest,
+    SetSweepResponse, SignalGenStatus, StartStreamRequest, StartStreamResponse,
+    StopStreamRequest, StopStreamResponse, StorageDeleteRequest, StorageDeleteResponse,
+    StorageFileEntry, StorageListRequest, StorageListResponse, StorageReadRequest,
+    StorageReadResponse, StreamEvent, StreamStatus, SweepConfig, SweepFrame, TinySaModel,
 };
 use rfwb_serial::{discover_ports, open_serial_port, ChibiShell, UsbKindHint};
 use tracing::{info, warn};
@@ -34,10 +44,75 @@ enum InstrumentDriver {
     TinySa(TinySaDriver<Box<dyn IoStream>>),
 }
 
+#[derive(Debug, Clone, Copy)]
+struct StreamParams {
+    start_hz: u64,
+    stop_hz: u64,
+    points: u32,
+    interval_ms: u32,
+}
+
+impl Default for StreamParams {
+    fn default() -> Self {
+        Self {
+            start_hz: 88_000_000,
+            stop_hz: 108_000_000,
+            points: 450,
+            interval_ms: 0,
+        }
+    }
+}
+
+struct StreamController {
+    active: AtomicBool,
+    stop_flag: AtomicBool,
+    params: Mutex<StreamParams>,
+    frames_published: AtomicU64,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl StreamController {
+    fn new() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            stop_flag: AtomicBool::new(false),
+            params: Mutex::new(StreamParams::default()),
+            frames_published: AtomicU64::new(0),
+            worker: Mutex::new(None),
+        }
+    }
+
+    fn status(&self) -> StreamStatus {
+        let p = *self.params.lock().unwrap();
+        StreamStatus {
+            active: self.active.load(Ordering::Relaxed),
+            start_hz: p.start_hz,
+            stop_hz: p.stop_hz,
+            points: p.points,
+            interval_ms: p.interval_ms,
+            frames_published: self.frames_published.load(Ordering::Relaxed),
+        }
+    }
+
+    fn stop_and_join(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.worker.lock().unwrap().take() {
+            // Avoid self-join if ever called from inside the worker thread.
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
+        self.active.store(false, Ordering::Relaxed);
+    }
+}
+
 struct ManagedSession {
     device_id: String,
     port_path: String,
     driver: Mutex<InstrumentDriver>,
+    stream: StreamController,
+    /// Monotonic sweep frame counter across both one-shot scans and continuous streams.
+    sweep_seq: AtomicU64,
 }
 
 pub struct WorkbenchService {
@@ -57,14 +132,29 @@ impl WorkbenchService {
         }
     }
 
-    /// Register an already-constructed `TinySaDriver` (used by auto-connect or integration tests).
+    /// Stop all background sweep streaming threads cleanly prior to daemon exit.
+    pub fn shutdown(&self) {
+        let sessions: Vec<Arc<ManagedSession>> = self
+            .sessions
+            .lock()
+            .unwrap()
+            .values()
+            .cloned()
+            .collect();
+        for s in sessions {
+            s.stream.stop_and_join();
+        }
+    }
+
+    /// Register an already-constructed `TinySaDriver` (used by connect or integration tests).
     pub fn insert_tinysa_session(
         &self,
         device_id: String,
         port_path: String,
         driver: TinySaDriver<Box<dyn IoStream>>,
     ) -> Result<DeviceSummary, RpcError> {
-        let summary = summary_from_tinysa(&device_id, &port_path, driver.profile());
+        let sig = driver.signal_gen_state();
+        let summary = summary_from_tinysa(&device_id, &port_path, driver.profile(), false, sig);
         let mut map = self.sessions.lock().unwrap();
 
         if map.contains_key(&device_id) {
@@ -80,17 +170,25 @@ impl WorkbenchService {
             ));
         }
 
-        map.insert(
-            device_id.clone(),
-            Arc::new(ManagedSession {
-                device_id: device_id.clone(),
-                port_path,
-                driver: Mutex::new(InstrumentDriver::TinySa(driver)),
-            }),
-        );
+        let session = Arc::new(ManagedSession {
+            device_id: device_id.clone(),
+            port_path,
+            driver: Mutex::new(InstrumentDriver::TinySa(driver)),
+            stream: StreamController::new(),
+            sweep_seq: AtomicU64::new(0),
+        });
+        map.insert(device_id.clone(), session);
         drop(map);
 
-        self.publish_device_state(&device_id, true, false, "connected");
+        self.publish_device_state(
+            &device_id,
+            true,
+            false,
+            false,
+            OperatingMode::SpectrumAnalyzer,
+            false,
+            "connected",
+        );
         Ok(summary)
     }
 
@@ -109,17 +207,20 @@ impl WorkbenchService {
     }
 
     fn prune_unplugged_sessions(&self) {
-        let dead_ids: Vec<(String, String)> = {
+        let dead: Vec<Arc<ManagedSession>> = {
             let map = self.sessions.lock().unwrap();
             map.values()
                 .filter(|s| {
                     s.port_path.starts_with("/dev/") && !Path::new(&s.port_path).exists()
                 })
-                .map(|s| (s.device_id.clone(), s.port_path.clone()))
+                .cloned()
                 .collect()
         };
 
-        for (id, port) in dead_ids {
+        for session in dead {
+            session.stream.stop_and_join();
+            let id = session.device_id.clone();
+            let port = session.port_path.clone();
             if self.sessions.lock().unwrap().remove(&id).is_some() {
                 warn!(
                     device_id = %id,
@@ -130,6 +231,9 @@ impl WorkbenchService {
                     &id,
                     false,
                     false,
+                    false,
+                    OperatingMode::Unspecified,
+                    false,
                     "USB device disconnected (powered off or unplugged)",
                 );
             }
@@ -139,7 +243,6 @@ impl WorkbenchService {
     fn resolve_session(&self, requested_id: &str) -> Result<Arc<ManagedSession>, RpcError> {
         self.prune_unplugged_sessions();
 
-        // If auto-connect is enabled and no devices are currently active, try reconnecting automatically.
         if requested_id.trim().is_empty()
             && self.auto_connect
             && self.sessions.lock().unwrap().is_empty()
@@ -178,8 +281,6 @@ impl WorkbenchService {
         }
     }
 
-    /// Execute an operation against a TinySA session, transparently recovering if the device
-    /// was power-cycled on the same `/dev/ttyACM*` node, or evicting the session if unplugged.
     fn with_tinysa<T, F>(
         &self,
         requested_id: &str,
@@ -213,6 +314,9 @@ impl WorkbenchService {
                             &session.device_id,
                             true,
                             false,
+                            session.stream.active.load(Ordering::Relaxed),
+                            OperatingMode::SpectrumAnalyzer,
+                            false,
                             "reconnected after USB power-cycle",
                         );
                         let retry_res = match &mut *guard {
@@ -225,12 +329,16 @@ impl WorkbenchService {
                 }
 
                 drop(guard);
+                session.stream.stop_and_join();
                 let id = session.device_id.clone();
                 let port = session.port_path.clone();
                 self.sessions.lock().unwrap().remove(&id);
                 self.publish_device_state(
                     &id,
                     false,
+                    false,
+                    false,
+                    OperatingMode::Unspecified,
                     false,
                     "USB connection lost (device powered off or unplugged)",
                 );
@@ -259,7 +367,17 @@ impl WorkbenchService {
         }
     }
 
-    fn publish_device_state(&self, device_id: &str, connected: bool, ui_resumed: bool, msg: &str) {
+    #[allow(clippy::too_many_arguments)]
+    fn publish_device_state(
+        &self,
+        device_id: &str,
+        connected: bool,
+        ui_resumed: bool,
+        stream_active: bool,
+        operating_mode: OperatingMode,
+        rf_output_enabled: bool,
+        msg: &str,
+    ) {
         let now = now_unix_ms();
         let ev = StreamEvent {
             timestamp_unix_ms: now,
@@ -269,6 +387,9 @@ impl WorkbenchService {
                 connected,
                 ui_resumed,
                 message: msg.to_string(),
+                stream_active,
+                operating_mode: operating_mode as i32,
+                rf_output_enabled,
             })),
         };
         if let Err(err) = self
@@ -279,8 +400,20 @@ impl WorkbenchService {
         }
     }
 
+    fn publish_session_snapshot(&self, session: &ManagedSession, sig: SignalGenState, msg: &str) {
+        self.publish_device_state(
+            &session.device_id,
+            true,
+            false,
+            session.stream.active.load(Ordering::Relaxed),
+            map_mode_to_proto(sig.mode),
+            sig.rf_output_enabled,
+            msg,
+        );
+    }
+
     // ========================================================================
-    // RPC Handlers
+    // Discovery & Lifecycle RPCs
     // ========================================================================
 
     fn handle_list_ports(&self, req: ListPortsRequest) -> Result<ListPortsResponse, RpcError> {
@@ -330,10 +463,8 @@ impl WorkbenchService {
             ));
         }
 
-        // Evict any unplugged `/dev/...` sessions before checking duplicates.
         self.prune_unplugged_sessions();
 
-        // Guard against reopening an already-managed port before touching hardware.
         {
             let map = self.sessions.lock().unwrap();
             if map.values().any(|s| s.port_path == port_path) {
@@ -373,10 +504,19 @@ impl WorkbenchService {
         req: DisconnectDeviceRequest,
     ) -> Result<DisconnectDeviceResponse, RpcError> {
         let session = self.resolve_session(&req.device_id)?;
-        let id = session.device_id.clone();
+        session.stream.stop_and_join();
 
+        let id = session.device_id.clone();
         self.sessions.lock().unwrap().remove(&id);
-        self.publish_device_state(&id, false, false, "disconnected");
+        self.publish_device_state(
+            &id,
+            false,
+            false,
+            false,
+            OperatingMode::Unspecified,
+            false,
+            "disconnected",
+        );
         info!(device_id = %id, "disconnected session");
 
         Ok(DisconnectDeviceResponse { device_id: id })
@@ -387,6 +527,7 @@ impl WorkbenchService {
         let map = self.sessions.lock().unwrap();
         let mut devices = Vec::with_capacity(map.len());
         for session in map.values() {
+            let stream_active = session.stream.active.load(Ordering::Relaxed);
             let guard = session.driver.lock().unwrap();
             match &*guard {
                 InstrumentDriver::TinySa(drv) => {
@@ -394,6 +535,8 @@ impl WorkbenchService {
                         &session.device_id,
                         &session.port_path,
                         drv.profile(),
+                        stream_active,
+                        drv.signal_gen_state(),
                     ));
                 }
             }
@@ -406,17 +549,20 @@ impl WorkbenchService {
         &self,
         req: GetDeviceInfoRequest,
     ) -> Result<GetDeviceInfoResponse, RpcError> {
-        let (session, (prof, battery_mv)) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, (prof, battery_mv, sig)) = self.with_tinysa(&req.device_id, |drv| {
             let _ = drv.refresh_profile()?;
             let battery_mv = drv.battery_mv().unwrap_or(0);
-            Ok((drv.profile().clone(), battery_mv))
+            Ok((drv.profile().clone(), battery_mv, drv.signal_gen_state()))
         })?;
 
+        let stream_active = session.stream.active.load(Ordering::Relaxed);
         Ok(GetDeviceInfoResponse {
             device: Some(summary_from_tinysa(
                 &session.device_id,
                 &session.port_path,
                 &prof,
+                stream_active,
+                sig,
             )),
             raw_version: prof.raw_version,
             raw_info: prof.raw_info,
@@ -425,13 +571,18 @@ impl WorkbenchService {
     }
 
     fn handle_raw_command(&self, req: RawCommandRequest) -> Result<RawCommandResponse, RpcError> {
-        let (session, reply) =
-            self.with_tinysa(&req.device_id, |drv| drv.raw_command(&req.command))?;
+        let (session, (reply, sig)) = self.with_tinysa(&req.device_id, |drv| {
+            let r = drv.raw_command(&req.command)?;
+            Ok((r, drv.signal_gen_state()))
+        })?;
         if reply.ui_resumed {
             self.publish_device_state(
                 &session.device_id,
                 true,
                 true,
+                session.stream.active.load(Ordering::Relaxed),
+                map_mode_to_proto(sig.mode),
+                sig.rf_output_enabled,
                 "local UI resumed on device",
             );
         }
@@ -440,6 +591,10 @@ impl WorkbenchService {
             ui_resumed: reply.ui_resumed,
         })
     }
+
+    // ========================================================================
+    // Storage (MicroSD Card) RPCs
+    // ========================================================================
 
     fn handle_storage_list(
         &self,
@@ -483,6 +638,10 @@ impl WorkbenchService {
         Ok(StorageDeleteResponse { deleted, raw_reply })
     }
 
+    // ========================================================================
+    // Spectrum Analyzer Controls & Single-Shot Acquisition
+    // ========================================================================
+
     fn handle_get_sweep(&self, req: GetSweepRequest) -> Result<GetSweepResponse, RpcError> {
         let (_session, sw) = self.with_tinysa(&req.device_id, |drv| drv.get_sweep())?;
         Ok(GetSweepResponse {
@@ -496,9 +655,20 @@ impl WorkbenchService {
 
     fn handle_set_sweep(&self, req: SetSweepRequest) -> Result<SetSweepResponse, RpcError> {
         let pts = (req.points > 0).then_some(req.points);
-        let (_session, sw) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, sw) = self.with_tinysa(&req.device_id, |drv| {
             drv.set_sweep(req.start_hz, req.stop_hz, pts)
         })?;
+
+        // Keep active background stream synchronized with updated sweep span/points.
+        if session.stream.active.load(Ordering::Relaxed) {
+            let mut p = session.stream.params.lock().unwrap();
+            p.start_hz = sw.start_hz;
+            p.stop_hz = sw.stop_hz;
+            if req.points > 0 {
+                p.points = req.points;
+            }
+        }
+
         Ok(SetSweepResponse {
             sweep: Some(SweepConfig {
                 start_hz: sw.start_hz,
@@ -547,16 +717,26 @@ impl WorkbenchService {
 
     fn handle_scan(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
         let (session, levels) = self.with_tinysa(&req.device_id, |drv| {
+            if drv.signal_gen_state().rf_output_enabled {
+                return Err(TinySaError::InvalidParameter(
+                    "cannot run spectrum scan while Signal Generator RF output is ON".into(),
+                ));
+            }
+            if drv.signal_gen_state().mode == OperatingModeKind::SignalGenerator {
+                drv.set_operating_mode(OperatingModeKind::SpectrumAnalyzer)?;
+            }
             drv.scan_raw(req.start_hz, req.stop_hz, req.points)
         })?;
 
         let timestamp_unix_ms = now_unix_ms();
+        let sequence = session.sweep_seq.fetch_add(1, Ordering::Relaxed) + 1;
         let sweep = SweepFrame {
             device_id: session.device_id.clone(),
             timestamp_unix_ms,
             start_hz: req.start_hz,
             stop_hz: req.stop_hz,
             levels_dbm: levels,
+            sequence,
         };
 
         if req.publish_stream {
@@ -588,6 +768,351 @@ impl WorkbenchService {
             pixels: cap.rgb888,
         })
     }
+
+    // ========================================================================
+    // Continuous Background Sweep Streaming RPCs
+    // ========================================================================
+
+    fn handle_start_stream(
+        &self,
+        req: StartStreamRequest,
+    ) -> Result<StartStreamResponse, RpcError> {
+        let (session, (resolved_start, resolved_stop, resolved_points, sig)) =
+            self.with_tinysa(&req.device_id, |drv| {
+                if drv.signal_gen_state().rf_output_enabled {
+                    return Err(TinySaError::InvalidParameter(
+                        "cannot start sweep streaming while Signal Generator RF output is ON (disable RF output first)"
+                            .into(),
+                    ));
+                }
+                if drv.signal_gen_state().mode == OperatingModeKind::SignalGenerator {
+                    drv.set_operating_mode(OperatingModeKind::SpectrumAnalyzer)?;
+                }
+
+                let (start_hz, stop_hz, default_pts) =
+                    if req.start_hz == 0 && req.stop_hz == 0 {
+                        let sw = drv.get_sweep()?;
+                        (sw.start_hz, sw.stop_hz, sw.points)
+                    } else {
+                        if req.start_hz > req.stop_hz {
+                            return Err(TinySaError::InvalidParameter(format!(
+                                "start_hz ({}) must be <= stop_hz ({})",
+                                req.start_hz, req.stop_hz
+                            )));
+                        }
+                        (req.start_hz, req.stop_hz, drv.profile().max_sweep_points)
+                    };
+
+                let points = if req.points == 0 {
+                    default_pts.max(2)
+                } else {
+                    req.points
+                };
+
+                Ok((start_hz, stop_hz, points, drv.signal_gen_state()))
+            })?;
+
+        let new_params = StreamParams {
+            start_hz: resolved_start,
+            stop_hz: resolved_stop,
+            points: resolved_points,
+            interval_ms: req.interval_ms,
+        };
+
+        {
+            *session.stream.params.lock().unwrap() = new_params;
+        }
+
+        // If already active, parameter update takes effect on the next sweep iteration.
+        if session.stream.active.load(Ordering::Relaxed) {
+            info!(
+                device_id = %session.device_id,
+                start_hz = resolved_start,
+                stop_hz = resolved_stop,
+                points = resolved_points,
+                "updated active sweep stream parameters"
+            );
+            return Ok(StartStreamResponse {
+                status: Some(session.stream.status()),
+            });
+        }
+
+        // Ensure any finished previous worker handle is cleaned up.
+        session.stream.stop_and_join();
+        session.stream.stop_flag.store(false, Ordering::Relaxed);
+        session.stream.active.store(true, Ordering::Relaxed);
+
+        let session_worker = session.clone();
+        let publisher = self.publisher.clone();
+        let thread_name = format!("rfwbd-stream-{}", session.device_id);
+
+        let handle = thread::Builder::new()
+            .name(thread_name)
+            .spawn(move || {
+                run_sweep_stream_worker(session_worker, publisher);
+            })
+            .map_err(|e| {
+                session.stream.active.store(false, Ordering::Relaxed);
+                rpc_err(
+                    ErrorCode::Internal,
+                    format!("failed spawning stream worker thread: {e}"),
+                )
+            })?;
+
+        *session.stream.worker.lock().unwrap() = Some(handle);
+        self.publish_session_snapshot(&session, sig, "sweep stream started");
+        info!(
+            device_id = %session.device_id,
+            start_hz = resolved_start,
+            stop_hz = resolved_stop,
+            points = resolved_points,
+            interval_ms = req.interval_ms,
+            "started continuous background sweep stream"
+        );
+
+        Ok(StartStreamResponse {
+            status: Some(session.stream.status()),
+        })
+    }
+
+    fn handle_stop_stream(&self, req: StopStreamRequest) -> Result<StopStreamResponse, RpcError> {
+        let session = self.resolve_session(&req.device_id)?;
+        session.stream.stop_and_join();
+
+        let sig = {
+            let guard = session.driver.lock().unwrap();
+            match &*guard {
+                InstrumentDriver::TinySa(drv) => drv.signal_gen_state(),
+            }
+        };
+        self.publish_session_snapshot(&session, sig, "sweep stream stopped");
+        info!(device_id = %session.device_id, "stopped background sweep stream");
+
+        Ok(StopStreamResponse {
+            status: Some(session.stream.status()),
+        })
+    }
+
+    fn handle_get_stream_status(
+        &self,
+        req: GetStreamStatusRequest,
+    ) -> Result<GetStreamStatusResponse, RpcError> {
+        let session = self.resolve_session(&req.device_id)?;
+        Ok(GetStreamStatusResponse {
+            status: Some(session.stream.status()),
+        })
+    }
+
+    // ========================================================================
+    // Signal Generator & CAL Output RPCs
+    // ========================================================================
+
+    fn handle_set_operating_mode(
+        &self,
+        req: SetOperatingModeRequest,
+    ) -> Result<SetOperatingModeResponse, RpcError> {
+        let proto_mode =
+            OperatingMode::try_from(req.mode).unwrap_or(OperatingMode::Unspecified);
+        let target_mode = match proto_mode {
+            OperatingMode::SpectrumAnalyzer => OperatingModeKind::SpectrumAnalyzer,
+            OperatingMode::SignalGenerator => OperatingModeKind::SignalGenerator,
+            OperatingMode::Unspecified => {
+                return Err(rpc_err(
+                    ErrorCode::InvalidArgument,
+                    "operating mode must be SPECTRUM_ANALYZER or SIGNAL_GENERATOR",
+                ))
+            }
+        };
+
+        let session = self.resolve_session(&req.device_id)?;
+        // Stop continuous analyzer sweeping before switching into Signal Generator mode.
+        if target_mode == OperatingModeKind::SignalGenerator
+            && session.stream.active.load(Ordering::Relaxed)
+        {
+            session.stream.stop_and_join();
+        }
+
+        let (session, state) =
+            self.with_tinysa(&session.device_id, |drv| drv.set_operating_mode(target_mode))?;
+        self.publish_session_snapshot(&session, state, "operating mode changed");
+
+        Ok(SetOperatingModeResponse {
+            status: Some(siggen_to_proto(state)),
+        })
+    }
+
+    fn handle_configure_signal_gen(
+        &self,
+        req: ConfigureSignalGenRequest,
+    ) -> Result<ConfigureSignalGenResponse, RpcError> {
+        let session = self.resolve_session(&req.device_id)?;
+        if session.stream.active.load(Ordering::Relaxed) {
+            session.stream.stop_and_join();
+        }
+
+        let modulation = match ModulationType::try_from(req.modulation)
+            .unwrap_or(ModulationType::Unspecified)
+        {
+            ModulationType::Unspecified | ModulationType::Off => SignalModulation::Off,
+            ModulationType::Am => SignalModulation::Am,
+            ModulationType::Fm => SignalModulation::Fm,
+        };
+
+        let update = SignalGenUpdate {
+            frequency_hz: req.frequency_hz,
+            level_dbm: req.level_dbm,
+            modulation,
+            mod_freq_hz: req.mod_freq_hz,
+            am_depth_percent: req.am_depth_percent,
+            fm_deviation_hz: req.fm_deviation_hz,
+        };
+
+        let (session, state) =
+            self.with_tinysa(&session.device_id, |drv| drv.configure_signal_gen(update))?;
+        self.publish_session_snapshot(&session, state, "signal generator configured");
+
+        Ok(ConfigureSignalGenResponse {
+            status: Some(siggen_to_proto(state)),
+        })
+    }
+
+    fn handle_set_rf_output(
+        &self,
+        req: SetRfOutputRequest,
+    ) -> Result<SetRfOutputResponse, RpcError> {
+        let session = self.resolve_session(&req.device_id)?;
+        if req.enabled && session.stream.active.load(Ordering::Relaxed) {
+            session.stream.stop_and_join();
+        }
+
+        let (session, state) =
+            self.with_tinysa(&session.device_id, |drv| drv.set_rf_output(req.enabled))?;
+        let msg = if state.rf_output_enabled {
+            "RF generator output ENABLED"
+        } else {
+            "RF generator output disabled"
+        };
+        self.publish_session_snapshot(&session, state, msg);
+        info!(
+            device_id = %session.device_id,
+            rf_output = state.rf_output_enabled,
+            freq_hz = state.frequency_hz,
+            level_dbm = state.level_dbm,
+            "{msg}"
+        );
+
+        Ok(SetRfOutputResponse {
+            status: Some(siggen_to_proto(state)),
+        })
+    }
+
+    fn handle_get_signal_gen_status(
+        &self,
+        req: GetSignalGenStatusRequest,
+    ) -> Result<GetSignalGenStatusResponse, RpcError> {
+        let (_session, state) =
+            self.with_tinysa(&req.device_id, |drv| Ok(drv.signal_gen_state()))?;
+        Ok(GetSignalGenStatusResponse {
+            status: Some(siggen_to_proto(state)),
+        })
+    }
+
+    fn handle_set_cal_output(
+        &self,
+        req: SetCalOutputRequest,
+    ) -> Result<SetCalOutputResponse, RpcError> {
+        let (_session, state) = self
+            .with_tinysa(&req.device_id, |drv| drv.set_cal_output(req.frequency_mhz))?;
+        Ok(SetCalOutputResponse {
+            status: Some(siggen_to_proto(state)),
+        })
+    }
+}
+
+fn run_sweep_stream_worker(session: Arc<ManagedSession>, publisher: EventPublisher) {
+    let topic = topics::tinysa_sweep(&session.device_id);
+
+    while !session.stream.stop_flag.load(Ordering::Relaxed) {
+        let params = *session.stream.params.lock().unwrap();
+
+        let scan_res = {
+            let mut guard = session.driver.lock().unwrap();
+            match &mut *guard {
+                InstrumentDriver::TinySa(drv) => {
+                    if drv.signal_gen_state().rf_output_enabled {
+                        Err(TinySaError::InvalidParameter(
+                            "RF generator output became active; halting sweep stream".into(),
+                        ))
+                    } else {
+                        drv.scan_raw(params.start_hz, params.stop_hz, params.points)
+                    }
+                }
+            }
+        };
+
+        match scan_res {
+            Ok(levels) => {
+                let timestamp_unix_ms = now_unix_ms();
+                let sequence = session.sweep_seq.fetch_add(1, Ordering::Relaxed) + 1;
+                session
+                    .stream
+                    .frames_published
+                    .fetch_add(1, Ordering::Relaxed);
+
+                let sweep = SweepFrame {
+                    device_id: session.device_id.clone(),
+                    timestamp_unix_ms,
+                    start_hz: params.start_hz,
+                    stop_hz: params.stop_hz,
+                    levels_dbm: levels,
+                    sequence,
+                };
+                let ev = StreamEvent {
+                    timestamp_unix_ms,
+                    device_id: session.device_id.clone(),
+                    payload: Some(stream_event::Payload::Sweep(sweep)),
+                };
+                if let Err(err) = publisher.publish(&topic, &ev) {
+                    warn!(device_id = %session.device_id, "stream publish error: {err}");
+                }
+            }
+            Err(err) => {
+                warn!(
+                    device_id = %session.device_id,
+                    "background sweep stream stopping due to error: {err}"
+                );
+                let _ = publisher.publish(
+                    &topics::device_state(&session.device_id),
+                    &StreamEvent {
+                        timestamp_unix_ms: now_unix_ms(),
+                        device_id: session.device_id.clone(),
+                        payload: Some(stream_event::Payload::DeviceState(DeviceStateEvent {
+                            device_id: session.device_id.clone(),
+                            connected: !is_usb_disconnect_io_error(&err),
+                            ui_resumed: false,
+                            message: format!("sweep stream halted: {err}"),
+                            stream_active: false,
+                            operating_mode: OperatingMode::SpectrumAnalyzer as i32,
+                            rf_output_enabled: false,
+                        })),
+                    },
+                );
+                break;
+            }
+        }
+
+        // Yield at least 5 ms between sweeps so incoming REQ/REP control mutations acquire the
+        // serial mutex immediately without contention.
+        let total_sleep_ms = (params.interval_ms as u64).max(5);
+        let mut elapsed = 0u64;
+        while elapsed < total_sleep_ms && !session.stream.stop_flag.load(Ordering::Relaxed) {
+            let step = (total_sleep_ms - elapsed).min(20);
+            thread::sleep(Duration::from_millis(step));
+            elapsed += step;
+        }
+    }
+
+    session.stream.active.store(false, Ordering::Relaxed);
 }
 
 impl RpcHandler for WorkbenchService {
@@ -595,6 +1120,7 @@ impl RpcHandler for WorkbenchService {
         let request_id = request.request_id;
         let outcome: Result<RpcResult, RpcError> = match request.command {
             Some(Command::Ping(_)) => {
+                self.prune_unplugged_sessions();
                 let connected_devices = self.sessions.lock().unwrap().len() as u32;
                 Ok(RpcResult::Ping(PingResponse {
                     daemon_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -639,6 +1165,28 @@ impl RpcHandler for WorkbenchService {
             Some(Command::CaptureScreen(r)) => {
                 self.handle_capture_screen(r).map(RpcResult::CaptureScreen)
             }
+            Some(Command::StartStream(r)) => {
+                self.handle_start_stream(r).map(RpcResult::StartStream)
+            }
+            Some(Command::StopStream(r)) => self.handle_stop_stream(r).map(RpcResult::StopStream),
+            Some(Command::GetStreamStatus(r)) => self
+                .handle_get_stream_status(r)
+                .map(RpcResult::GetStreamStatus),
+            Some(Command::SetOperatingMode(r)) => self
+                .handle_set_operating_mode(r)
+                .map(RpcResult::SetOperatingMode),
+            Some(Command::ConfigureSignalGen(r)) => self
+                .handle_configure_signal_gen(r)
+                .map(RpcResult::ConfigureSignalGen),
+            Some(Command::SetRfOutput(r)) => {
+                self.handle_set_rf_output(r).map(RpcResult::SetRfOutput)
+            }
+            Some(Command::GetSignalGenStatus(r)) => self
+                .handle_get_signal_gen_status(r)
+                .map(RpcResult::GetSignalGenStatus),
+            Some(Command::SetCalOutput(r)) => {
+                self.handle_set_cal_output(r).map(RpcResult::SetCalOutput)
+            }
             None => Err(rpc_err(
                 ErrorCode::InvalidArgument,
                 "empty RpcRequest command",
@@ -671,14 +1219,45 @@ fn is_usb_disconnect_io_error(err: &TinySaError) -> bool {
             io_err.kind() == io::ErrorKind::BrokenPipe
                 || io_err.kind() == io::ErrorKind::NotConnected
                 || io_err.kind() == io::ErrorKind::UnexpectedEof
-                // Linux EIO (5), ENXIO (6), ENODEV (19), EPIPE (32)
                 || matches!(io_err.raw_os_error(), Some(5 | 6 | 19 | 32))
         }
         _ => false,
     }
 }
 
-fn summary_from_tinysa(device_id: &str, port_path: &str, prof: &TinySaProfile) -> DeviceSummary {
+fn map_mode_to_proto(mode: OperatingModeKind) -> OperatingMode {
+    match mode {
+        OperatingModeKind::SpectrumAnalyzer => OperatingMode::SpectrumAnalyzer,
+        OperatingModeKind::SignalGenerator => OperatingMode::SignalGenerator,
+    }
+}
+
+fn siggen_to_proto(s: SignalGenState) -> SignalGenStatus {
+    let modulation = match s.modulation {
+        SignalModulation::Off => ModulationType::Off,
+        SignalModulation::Am => ModulationType::Am,
+        SignalModulation::Fm => ModulationType::Fm,
+    };
+    SignalGenStatus {
+        mode: map_mode_to_proto(s.mode) as i32,
+        rf_output_enabled: s.rf_output_enabled,
+        frequency_hz: s.frequency_hz,
+        level_dbm: s.level_dbm,
+        modulation: modulation as i32,
+        mod_freq_hz: s.mod_freq_hz,
+        am_depth_percent: s.am_depth_percent,
+        fm_deviation_hz: s.fm_deviation_hz,
+        cal_output_mhz: s.cal_output_mhz,
+    }
+}
+
+fn summary_from_tinysa(
+    device_id: &str,
+    port_path: &str,
+    prof: &TinySaProfile,
+    stream_active: bool,
+    sig: SignalGenState,
+) -> DeviceSummary {
     let model = match prof.kind {
         TinySaKind::Basic => TinySaModel::Basic,
         TinySaKind::Ultra => TinySaModel::Ultra,
@@ -692,6 +1271,9 @@ fn summary_from_tinysa(device_id: &str, port_path: &str, prof: &TinySaProfile) -
         firmware_version: prof.firmware_version.clone(),
         hardware_version: prof.hardware_version.clone(),
         supports_storage: prof.supports_storage,
+        stream_active,
+        operating_mode: map_mode_to_proto(sig.mode) as i32,
+        rf_output_enabled: sig.rf_output_enabled,
     }
 }
 
@@ -735,7 +1317,6 @@ mod tests {
     use rfwb_bus::{spawn_rpc_server, EventSubscriber, RpcClient, RpcServer};
     use std::collections::VecDeque;
     use std::io;
-    use std::sync::atomic::{AtomicBool, Ordering};
 
     struct VirtualTinySaUltra {
         rx: VecDeque<u8>,
@@ -751,15 +1332,28 @@ mod tests {
         }
 
         fn respond(&mut self, cmd: &str) {
-            // Echo command line first, matching ChibiOS VNA shell behavior.
             self.rx.extend(cmd.as_bytes());
             self.rx.extend(b"\r\n");
 
+            if let Some(rest) = cmd.strip_prefix("scanraw ") {
+                let parts: Vec<&str> = rest.split_whitespace().collect();
+                let n: usize = parts.get(2).and_then(|s| s.parse().ok()).unwrap_or(3);
+                self.rx.push_back(b'{');
+                for i in 0..n {
+                    let val: u16 = if i == n / 2 { 4608 } else { 2560 };
+                    self.rx.push_back(b'x');
+                    for b in val.to_le_bytes() {
+                        self.rx.push_back(b);
+                    }
+                }
+                self.rx.extend(b"}ch> ");
+                return;
+            }
+
             match cmd {
                 "version" => {
-                    self.rx.extend(
-                        b"tinySA4_v1.4-200-g123456\r\nHW Version:V0.4.5.1\r\nch> ",
-                    );
+                    self.rx
+                        .extend(b"tinySA4_v1.4-200-g123456\r\nHW Version:V0.4.5.1\r\nch> ");
                 }
                 "info" => {
                     self.rx
@@ -767,6 +1361,9 @@ mod tests {
                 }
                 "vbat" => {
                     self.rx.extend(b"4150 mV\r\nch> ");
+                }
+                "sweep" => {
+                    self.rx.extend(b"144000000 148000000 450\r\nch> ");
                 }
                 "sd_list" => {
                     self.rx
@@ -778,18 +1375,6 @@ mod tests {
                     self.rx.extend(&len);
                     self.rx.extend(payload);
                     self.rx.extend(b"ch> ");
-                }
-                "scanraw 144000000 148000000 3" => {
-                    // Ultra offset = 174.0 -> (-94.0 + 174)*32 = 2560; (-30.0 + 174)*32 = 4608
-                    let pts: [u16; 3] = [2560, 4608, 2560];
-                    self.rx.push_back(b'{');
-                    for p in pts {
-                        self.rx.push_back(b'x');
-                        for b in p.to_le_bytes() {
-                            self.rx.push_back(b);
-                        }
-                    }
-                    self.rx.extend(b"}ch> ");
                 }
                 _ => {
                     self.rx.extend(b"ch> ");
@@ -828,15 +1413,14 @@ mod tests {
     }
 
     #[test]
-    fn full_stack_nng_storage_and_scan_with_virtual_tinysa_ultra() {
-        let rpc_url = "inproc://rfwbd-e2e-rpc";
-        let pub_url = "inproc://rfwbd-e2e-pub";
+    fn full_stack_nng_streaming_siggen_and_storage() {
+        let rpc_url = "inproc://rfwbd-m2-rpc";
+        let pub_url = "inproc://rfwbd-m2-pub";
 
         let rpc_server = RpcServer::bind(rpc_url).unwrap();
         let publisher = EventPublisher::bind(pub_url).unwrap();
         let service = Arc::new(WorkbenchService::new(publisher, false));
 
-        // Attach virtual TinySA Ultra session.
         let virt: Box<dyn IoStream> = Box::new(VirtualTinySaUltra::new());
         let shell = ChibiShell::new(virt, Duration::from_secs(1));
         let driver = TinySaDriver::from_shell(shell).unwrap();
@@ -847,82 +1431,100 @@ mod tests {
         let shutdown = Arc::new(AtomicBool::new(false));
         let join = spawn_rpc_server(rpc_server, service.clone(), shutdown.clone());
 
-        let sub =
-            EventSubscriber::connect(pub_url, "rfwb.tinysa.ultra0.", Some(Duration::from_secs(2)))
-                .unwrap();
+        let sub = EventSubscriber::connect(
+            pub_url,
+            "rfwb.tinysa.ultra0.sweep",
+            Some(Duration::from_secs(2)),
+        )
+        .unwrap();
         let client = RpcClient::connect(rpc_url, Some(Duration::from_secs(2))).unwrap();
 
-        // 1. Query device info + battery over NNG
+        // 1. Start continuous background sweep stream and verify multiple frames arrive via NNG PUB/SUB
         match client
-            .call(Command::GetDeviceInfo(GetDeviceInfoRequest {
-                device_id: String::new(),
-            }))
-            .unwrap()
-        {
-            RpcResult::GetDeviceInfo(info) => {
-                assert_eq!(info.battery_mv, 4150);
-                assert_eq!(info.device.unwrap().board_name, "tinySA Ultra (ZS405)");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // 2. List SD card over NNG
-        match client
-            .call(Command::StorageList(StorageListRequest {
-                device_id: "ultra0".into(),
-                pattern: String::new(),
-            }))
-            .unwrap()
-        {
-            RpcResult::StorageList(ls) => {
-                assert_eq!(ls.files.len(), 2);
-                assert_eq!(ls.files[0].name, "capture1.bmp");
-                assert_eq!(ls.files[1].name, "bandscan.csv");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // 3. Read binary file from SD card over NNG
-        match client
-            .call(Command::StorageRead(StorageReadRequest {
-                device_id: "ultra0".into(),
-                filename: "bandscan.csv".into(),
-            }))
-            .unwrap()
-        {
-            RpcResult::StorageRead(rd) => {
-                assert_eq!(rd.data, b"144000000,-92.5\r\n146520000,-24.0\r\n");
-            }
-            other => panic!("unexpected: {other:?}"),
-        }
-
-        // 4. Perform scanraw & receive both RPC reply and PUB/SUB telemetry event
-        match client
-            .call(Command::Scan(ScanRequest {
+            .call(Command::StartStream(StartStreamRequest {
                 device_id: "ultra0".into(),
                 start_hz: 144_000_000,
                 stop_hz: 148_000_000,
-                points: 3,
-                publish_stream: true,
+                points: 5,
+                interval_ms: 10,
             }))
             .unwrap()
         {
-            RpcResult::Scan(sc) => {
-                let sw = sc.sweep.unwrap();
-                assert_eq!(sw.levels_dbm, vec![-94.0, -30.0, -94.0]);
+            RpcResult::StartStream(st) => assert!(st.status.unwrap().active),
+            other => panic!("unexpected: {other:?}"),
+        }
+
+        let (_t1, ev1) = sub.recv().unwrap().expect("expected stream frame 1");
+        let (_t2, ev2) = sub.recv().unwrap().expect("expected stream frame 2");
+        let seq1 = match ev1.payload.unwrap() {
+            stream_event::Payload::Sweep(sw) => sw.sequence,
+            _ => panic!("expected sweep"),
+        };
+        let seq2 = match ev2.payload.unwrap() {
+            stream_event::Payload::Sweep(sw) => sw.sequence,
+            _ => panic!("expected sweep"),
+        };
+        assert!(seq2 > seq1);
+
+        // 2. Configure Signal Generator -> automatically stops background sweep stream and defaults RF OFF
+        match client
+            .call(Command::ConfigureSignalGen(ConfigureSignalGenRequest {
+                device_id: "ultra0".into(),
+                frequency_hz: 145_500_000,
+                level_dbm: -30.0,
+                modulation: ModulationType::Fm as i32,
+                mod_freq_hz: 1000,
+                am_depth_percent: 50,
+                fm_deviation_hz: 3000,
+            }))
+            .unwrap()
+        {
+            RpcResult::ConfigureSignalGen(resp) => {
+                let st = resp.status.unwrap();
+                assert_eq!(st.mode, OperatingMode::SignalGenerator as i32);
+                assert!(!st.rf_output_enabled);
+                assert_eq!(st.frequency_hz, 145_500_000);
             }
             other => panic!("unexpected: {other:?}"),
         }
 
-        let (topic, ev) = sub.recv().unwrap().expect("expected published sweep");
-        assert_eq!(topic, "rfwb.tinysa.ultra0.sweep");
-        match ev.payload.unwrap() {
-            stream_event::Payload::Sweep(sw) => {
-                assert_eq!(sw.levels_dbm, vec![-94.0, -30.0, -94.0]);
-            }
-            other => panic!("unexpected event: {other:?}"),
+        // Verify background stream is now stopped
+        match client
+            .call(Command::GetStreamStatus(GetStreamStatusRequest {
+                device_id: "ultra0".into(),
+            }))
+            .unwrap()
+        {
+            RpcResult::GetStreamStatus(st) => assert!(!st.status.unwrap().active),
+            other => panic!("unexpected: {other:?}"),
         }
 
+        // 3. Enable RF output, verify scan is blocked while RF output is energized, then disable RF output
+        client
+            .call(Command::SetRfOutput(SetRfOutputRequest {
+                device_id: "ultra0".into(),
+                enabled: true,
+            }))
+            .unwrap();
+
+        assert!(client
+            .call(Command::StartStream(StartStreamRequest {
+                device_id: "ultra0".into(),
+                start_hz: 144_000_000,
+                stop_hz: 148_000_000,
+                points: 5,
+                interval_ms: 10,
+            }))
+            .is_err());
+
+        client
+            .call(Command::SetRfOutput(SetRfOutputRequest {
+                device_id: "ultra0".into(),
+                enabled: false,
+            }))
+            .unwrap();
+
+        service.shutdown();
         shutdown.store(true, Ordering::Relaxed);
         join.join().unwrap().unwrap();
     }

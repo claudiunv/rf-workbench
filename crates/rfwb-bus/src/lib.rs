@@ -237,6 +237,7 @@ mod tests {
                                 start_hz: 88_000_000,
                                 stop_hz: 108_000_000,
                                 levels_dbm: vec![-90.0, -45.5],
+                                sequence: 1,
                             })),
                         },
                     );

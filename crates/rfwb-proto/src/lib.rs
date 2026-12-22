@@ -7,6 +7,9 @@
 use prost::Message;
 use thiserror::Error;
 
+pub mod bmp;
+pub mod freq;
+
 pub mod v1 {
     include!(concat!(env!("OUT_DIR"), "/rfwb.v1.rs"));
 }
@@ -169,6 +172,7 @@ mod tests {
                 start_hz: 144_000_000,
                 stop_hz: 148_000_000,
                 levels_dbm: vec![-95.5, -80.0, -22.25],
+                sequence: 1,
             })),
         };
 

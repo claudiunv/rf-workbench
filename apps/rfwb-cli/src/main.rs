@@ -1,6 +1,3 @@
-mod bmp;
-mod freq;
-
 use std::fs;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -11,18 +8,19 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rfwb_bus::{EventSubscriber, RpcClient};
+use rfwb_proto::bmp::encode_rgb888_to_bmp;
+use rfwb_proto::freq::{format_freq_hz, parse_freq_hz};
 use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
-    ConnectDeviceRequest, DisconnectDeviceRequest, GetDeviceInfoRequest, GetSweepRequest,
-    InstrumentKind, ListDevicesRequest, ListPortsRequest, PingRequest, PixelFormat,
-    RawCommandRequest, ScanRequest, SetAttenuationRequest, SetLnaRequest, SetPausedRequest,
-    SetRbwRequest, SetRemoteUiRequest, SetSweepRequest, StorageDeleteRequest, StorageListRequest,
-    StorageReadRequest,
+    ConfigureSignalGenRequest, ConnectDeviceRequest, DisconnectDeviceRequest, GetDeviceInfoRequest,
+    GetSignalGenStatusRequest, GetStreamStatusRequest, GetSweepRequest, InstrumentKind,
+    ListDevicesRequest, ListPortsRequest, ModulationType, OperatingMode, PingRequest, PixelFormat,
+    RawCommandRequest, ScanRequest, SetAttenuationRequest, SetCalOutputRequest, SetLnaRequest,
+    SetOperatingModeRequest, SetPausedRequest, SetRbwRequest, SetRemoteUiRequest,
+    SetRfOutputRequest, SetSweepRequest, SignalGenStatus, StartStreamRequest, StopStreamRequest,
+    StorageDeleteRequest, StorageListRequest, StorageReadRequest,
 };
 use rfwb_proto::{topics, DEFAULT_PUB_URL, DEFAULT_RPC_URL};
-
-use crate::bmp::encode_rgb888_to_bmp;
-use crate::freq::{format_freq_hz, parse_freq_hz};
 
 /// RF Workbench CLI (`rfwb`) — talks to `rfwbd` over nanomsg NNG.
 #[derive(Debug, Parser)]
@@ -98,7 +96,7 @@ enum TopCommand {
         action: SdAction,
     },
 
-    /// TinySA control, sweeps, and screen capture
+    /// TinySA control, streaming, signal generator, and screen capture
     Tinysa {
         #[command(subcommand)]
         action: TinySaAction,
@@ -149,6 +147,21 @@ enum SdAction {
 enum OnOff {
     On,
     Off,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModeArg {
+    /// Spectrum Analyzer (`mode low input`, RF output forced OFF)
+    Sa,
+    /// Signal Generator (`mode low output`, RF output defaults OFF)
+    Gen,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum ModArg {
+    Off,
+    Am,
+    Fm,
 }
 
 #[derive(Debug, Subcommand)]
@@ -217,30 +230,54 @@ enum TinySaAction {
         banner: String,
     },
 
-    /// Run a binary `scanraw` sweep, print peak/floor summary, optionally save CSV and broadcast on NNG PUB
+    /// Run a single binary `scanraw` sweep, print peak/floor summary, optionally save CSV
     Scan {
         #[arg(long)]
         id: Option<String>,
 
-        /// Start frequency (e.g. 88M, 144MHz, 7.0M)
         #[arg(long)]
         start: String,
 
-        /// Stop frequency (e.g. 108M, 148MHz, 7.3M)
         #[arg(long)]
         stop: String,
 
-        /// Number of points (0 = model default: 450 on Ultra, 290 on Basic; scanraw allows >450 too)
         #[arg(long, default_value_t = 0)]
         points: u32,
 
-        /// Optional path to save `frequency_hz,level_dbm` CSV
         #[arg(long)]
         csv: Option<PathBuf>,
 
-        /// Skip broadcasting the sweep frame on the daemon's NNG PUB socket
         #[arg(long)]
         no_publish: bool,
+    },
+
+    /// Manage continuous background sweep streaming published on NNG PUB0
+    Stream {
+        #[command(subcommand)]
+        cmd: StreamAction,
+    },
+
+    /// Switch operating mode between Spectrum Analyzer (`sa`) and Signal Generator (`gen`)
+    Mode {
+        #[arg(long)]
+        id: Option<String>,
+
+        mode: ModeArg,
+    },
+
+    /// Signal Generator configuration & RF output controls
+    Gen {
+        #[command(subcommand)]
+        cmd: GenAction,
+    },
+
+    /// Control CAL SMA port reference square-wave output (`off`, `1`, `2`, `3`, `4`, `10`, `15`, `30` MHz)
+    Cal {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// "off" or frequency in MHz (1, 2, 3, 4, 10, 15, 30)
+        freq_mhz: String,
     },
 
     /// Capture the TinySA screen over USB and save as a 24-bit `.bmp` image
@@ -248,8 +285,91 @@ enum TinySaAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// Output BMP file path (e.g. `screen.bmp`)
         output: PathBuf,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum StreamAction {
+    /// Start (or update) continuous background sweep streaming on `rfwbd`
+    Start {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Optional start frequency (uses device's current sweep if omitted)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// Optional stop frequency (uses device's current sweep if omitted)
+        #[arg(long)]
+        stop: Option<String>,
+
+        /// Sweep points (0 = model default: 450 on Ultra, 290 on Basic)
+        #[arg(long, default_value_t = 0)]
+        points: u32,
+
+        /// Extra delay between sweeps in milliseconds (0 = back-to-back)
+        #[arg(long, default_value_t = 0)]
+        interval_ms: u32,
+    },
+
+    /// Stop continuous background sweep streaming
+    Stop {
+        #[arg(long)]
+        id: Option<String>,
+    },
+
+    /// Query background sweep stream status and frame count
+    Status {
+        #[arg(long)]
+        id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum GenAction {
+    /// Show current Signal Generator & CAL output status
+    Status {
+        #[arg(long)]
+        id: Option<String>,
+    },
+
+    /// Configure CW frequency, output level (dBm), and optional AM/FM modulation
+    Config {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Carrier frequency (e.g. 145.5M, 10M, 433.92MHz)
+        #[arg(long)]
+        freq: String,
+
+        /// Output level in dBm (e.g. -30.0; range -76..-6 on Ultra)
+        #[arg(long, allow_hyphen_values = true)]
+        level: f32,
+
+        /// Modulation mode (`off`, `am`, `fm`)
+        #[arg(long, value_enum, default_value_t = ModArg::Off)]
+        r#mod: ModArg,
+
+        /// Modulation audio tone frequency in Hz (100..6000)
+        #[arg(long, default_value_t = 1000)]
+        mod_freq: u32,
+
+        /// AM modulation depth in % (10..100, Ultra)
+        #[arg(long, default_value_t = 50)]
+        am_depth: u32,
+
+        /// FM frequency deviation in Hz (e.g. 3000 for NFM, 75000 for WFM, Ultra)
+        #[arg(long, default_value_t = 3000)]
+        fm_dev: u32,
+    },
+
+    /// Explicitly enable or disable Signal Generator RF output (`on` / `off`)
+    Output {
+        #[arg(long)]
+        id: Option<String>,
+
+        state: OnOff,
     },
 }
 
@@ -290,12 +410,7 @@ fn main() -> Result<()> {
                             .unwrap_or(InstrumentKind::Unspecified);
                         println!(
                             "{:<16} VID:PID {:04X}:{:04X}  hint={:?}  product='{}'  serial='{}'",
-                            p.port_path,
-                            p.usb_vid,
-                            p.usb_pid,
-                            hint,
-                            p.product,
-                            p.serial_number
+                            p.port_path, p.usb_vid, p.usb_pid, hint, p.product, p.serial_number
                         );
                     }
                 }
@@ -345,13 +460,17 @@ fn main() -> Result<()> {
                     println!("No devices currently connected in rfwbd.");
                 } else {
                     for d in resp.devices {
+                        let mode = OperatingMode::try_from(d.operating_mode)
+                            .unwrap_or(OperatingMode::Unspecified);
                         println!(
-                            "{:<10} {:<15} {:<24} FW={}  storage={}",
+                            "{:<10} {:<14} {:<23} FW={}  mode={:?}  stream={}  rf_out={}",
                             d.device_id,
                             d.port_path,
                             d.board_name,
                             d.firmware_version,
-                            if d.supports_storage { "yes" } else { "no" }
+                            mode,
+                            if d.stream_active { "ON" } else { "off" },
+                            if d.rf_output_enabled { "ON" } else { "off" }
                         );
                     }
                 }
@@ -365,6 +484,8 @@ fn main() -> Result<()> {
                 }))?
             {
                 if let Some(d) = info.device {
+                    let mode = OperatingMode::try_from(d.operating_mode)
+                        .unwrap_or(OperatingMode::Unspecified);
                     println!("Device ID   : {}", d.device_id);
                     println!("Serial Port : {}", d.port_path);
                     println!("Model       : {}", d.board_name);
@@ -379,6 +500,9 @@ fn main() -> Result<()> {
                             info.battery_mv
                         );
                     }
+                    println!("Mode        : {:?}", mode);
+                    println!("RF Output   : {}", if d.rf_output_enabled { "ON" } else { "OFF" });
+                    println!("Streaming   : {}", if d.stream_active { "ACTIVE" } else { "idle" });
                     println!("SD Storage  : {}", d.supports_storage);
                     if !info.raw_info.is_empty() {
                         println!("\n--- Device Info ---\n{}", info.raw_info);
@@ -444,16 +568,12 @@ fn handle_sd(client: &RpcClient, action: SdAction) -> Result<()> {
             remote_file,
             local_path,
         } => {
-            let out_path = local_path.unwrap_or_else(|| {
-                // Prevent leading '-' filenames like `-0.bmp` from confusing downstream CLI tools if desired,
-                // while preserving the exact filename inside the current directory `./-0.bmp`.
-                PathBuf::from(&remote_file)
-            });
+            let out_path = local_path.unwrap_or_else(|| PathBuf::from(&remote_file));
 
             if let RpcResult::StorageRead(resp) =
                 client.call(Command::StorageRead(StorageReadRequest {
                     device_id: id.unwrap_or_default(),
-                    filename: remote_file.clone(),
+                    filename: remote_file,
                 }))?
             {
                 fs::write(&out_path, &resp.data)
@@ -689,6 +809,175 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
             }
         }
 
+        TinySaAction::Stream { cmd } => match cmd {
+            StreamAction::Start {
+                id,
+                start,
+                stop,
+                points,
+                interval_ms,
+            } => {
+                let (start_hz, stop_hz) = match (start, stop) {
+                    (None, None) => (0, 0),
+                    (Some(s), Some(e)) => (parse_freq_hz(&s)?, parse_freq_hz(&e)?),
+                    _ => bail!("provide both --start and --stop, or omit both to stream current sweep"),
+                };
+                if let RpcResult::StartStream(resp) =
+                    client.call(Command::StartStream(StartStreamRequest {
+                        device_id: id.unwrap_or_default(),
+                        start_hz,
+                        stop_hz,
+                        points,
+                        interval_ms,
+                    }))?
+                {
+                    if let Some(st) = resp.status {
+                        println!(
+                            "Background sweep stream ACTIVE: {} .. {} ({} pts, interval={} ms)",
+                            format_freq_hz(st.start_hz),
+                            format_freq_hz(st.stop_hz),
+                            st.points,
+                            st.interval_ms
+                        );
+                    }
+                }
+            }
+
+            StreamAction::Stop { id } => {
+                if let RpcResult::StopStream(resp) =
+                    client.call(Command::StopStream(StopStreamRequest {
+                        device_id: id.unwrap_or_default(),
+                    }))?
+                {
+                    let frames = resp.status.map(|s| s.frames_published).unwrap_or(0);
+                    println!("Background sweep stream STOPPED (total frames published: {frames})");
+                }
+            }
+
+            StreamAction::Status { id } => {
+                if let RpcResult::GetStreamStatus(resp) =
+                    client.call(Command::GetStreamStatus(GetStreamStatusRequest {
+                        device_id: id.unwrap_or_default(),
+                    }))?
+                {
+                    if let Some(st) = resp.status {
+                        println!(
+                            "Stream: {} | {} .. {} | {} pts | interval={} ms | frames={}",
+                            if st.active { "ACTIVE" } else { "STOPPED" },
+                            format_freq_hz(st.start_hz),
+                            format_freq_hz(st.stop_hz),
+                            st.points,
+                            st.interval_ms,
+                            st.frames_published
+                        );
+                    }
+                }
+            }
+        },
+
+        TinySaAction::Mode { id, mode } => {
+            let proto_mode = match mode {
+                ModeArg::Sa => OperatingMode::SpectrumAnalyzer,
+                ModeArg::Gen => OperatingMode::SignalGenerator,
+            };
+            if let RpcResult::SetOperatingMode(resp) =
+                client.call(Command::SetOperatingMode(SetOperatingModeRequest {
+                    device_id: id.unwrap_or_default(),
+                    mode: proto_mode as i32,
+                }))?
+            {
+                if let Some(st) = resp.status {
+                    print_siggen_status(&st);
+                }
+            }
+        }
+
+        TinySaAction::Gen { cmd } => match cmd {
+            GenAction::Status { id } => {
+                if let RpcResult::GetSignalGenStatus(resp) =
+                    client.call(Command::GetSignalGenStatus(GetSignalGenStatusRequest {
+                        device_id: id.unwrap_or_default(),
+                    }))?
+                {
+                    if let Some(st) = resp.status {
+                        print_siggen_status(&st);
+                    }
+                }
+            }
+
+            GenAction::Config {
+                id,
+                freq,
+                level,
+                r#mod,
+                mod_freq,
+                am_depth,
+                fm_dev,
+            } => {
+                let frequency_hz = parse_freq_hz(&freq)?;
+                let modulation = match r#mod {
+                    ModArg::Off => ModulationType::Off,
+                    ModArg::Am => ModulationType::Am,
+                    ModArg::Fm => ModulationType::Fm,
+                };
+                if let RpcResult::ConfigureSignalGen(resp) =
+                    client.call(Command::ConfigureSignalGen(ConfigureSignalGenRequest {
+                        device_id: id.unwrap_or_default(),
+                        frequency_hz,
+                        level_dbm: level,
+                        modulation: modulation as i32,
+                        mod_freq_hz: mod_freq,
+                        am_depth_percent: am_depth,
+                        fm_deviation_hz: fm_dev,
+                    }))?
+                {
+                    if let Some(st) = resp.status {
+                        print_siggen_status(&st);
+                    }
+                }
+            }
+
+            GenAction::Output { id, state } => {
+                let enabled = matches!(state, OnOff::On);
+                if let RpcResult::SetRfOutput(resp) =
+                    client.call(Command::SetRfOutput(SetRfOutputRequest {
+                        device_id: id.unwrap_or_default(),
+                        enabled,
+                    }))?
+                {
+                    if let Some(st) = resp.status {
+                        print_siggen_status(&st);
+                    }
+                }
+            }
+        },
+
+        TinySaAction::Cal { id, freq_mhz } => {
+            let mhz = if freq_mhz.eq_ignore_ascii_case("off") {
+                0
+            } else {
+                freq_mhz.parse::<u32>().with_context(|| {
+                    format!(
+                        "expected 'off' or MHz integer (1,2,3,4,10,15,30), got '{freq_mhz}'"
+                    )
+                })?
+            };
+            if let RpcResult::SetCalOutput(resp) =
+                client.call(Command::SetCalOutput(SetCalOutputRequest {
+                    device_id: id.unwrap_or_default(),
+                    frequency_mhz: mhz,
+                }))?
+            {
+                if let Some(st) = resp.status {
+                    if st.cal_output_mhz == 0 {
+                        println!("CAL output disabled");
+                    } else {
+                        println!("CAL output set to {} MHz", st.cal_output_mhz);
+                    }
+                }
+            }
+        }
+
         TinySaAction::Capture { id, output } => {
             if let RpcResult::CaptureScreen(cap) =
                 client.call(Command::CaptureScreen(CaptureScreenRequest {
@@ -716,6 +1005,27 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
     Ok(())
 }
 
+fn print_siggen_status(st: &SignalGenStatus) {
+    let mode = OperatingMode::try_from(st.mode).unwrap_or(OperatingMode::Unspecified);
+    let m = ModulationType::try_from(st.modulation).unwrap_or(ModulationType::Unspecified);
+    println!(
+        "Mode: {:?} | RF Output: {} | Carrier: {} @ {:.1} dBm | Mod: {:?} (tone={} Hz, AM={}% / FM dev={} Hz) | CAL: {}",
+        mode,
+        if st.rf_output_enabled { "ON" } else { "OFF" },
+        format_freq_hz(st.frequency_hz),
+        st.level_dbm,
+        m,
+        st.mod_freq_hz,
+        st.am_depth_percent,
+        st.fm_deviation_hz,
+        if st.cal_output_mhz == 0 {
+            "OFF".to_string()
+        } else {
+            format!("{} MHz", st.cal_output_mhz)
+        }
+    );
+}
+
 fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
     let sub = EventSubscriber::connect(pub_url, topic_prefix, Some(Duration::from_millis(250)))
         .with_context(|| format!("failed subscribing to NNG PUB endpoint {pub_url}"))?;
@@ -739,7 +1049,8 @@ fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
                         .copied()
                         .fold(f32::NEG_INFINITY, f32::max);
                     println!(
-                        "[{topic}] sweep {}..{} ({} pts, peak={peak:.2} dBm)",
+                        "[{topic} #{}] sweep {}..{} ({} pts, peak={peak:.2} dBm)",
+                        sw.sequence,
                         format_freq_hz(sw.start_hz),
                         format_freq_hz(sw.stop_hz),
                         sw.levels_dbm.len()
@@ -747,8 +1058,12 @@ fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
                 }
                 Some(stream_event::Payload::DeviceState(st)) => {
                     println!(
-                        "[{topic}] connected={} ui_resumed={} msg='{}'",
-                        st.connected, st.ui_resumed, st.message
+                        "[{topic}] connected={} stream={} rf_out={} ui_resumed={} msg='{}'",
+                        st.connected,
+                        st.stream_active,
+                        st.rf_output_enabled,
+                        st.ui_resumed,
+                        st.message
                     );
                 }
                 None => {

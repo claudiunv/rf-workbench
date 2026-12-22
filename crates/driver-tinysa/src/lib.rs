@@ -51,6 +51,59 @@ pub struct ScreenCapture {
     pub rgb888: Vec<u8>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatingModeKind {
+    SpectrumAnalyzer,
+    SignalGenerator,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalModulation {
+    Off,
+    Am,
+    Fm,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SignalGenState {
+    pub mode: OperatingModeKind,
+    pub rf_output_enabled: bool,
+    pub frequency_hz: u64,
+    pub level_dbm: f32,
+    pub modulation: SignalModulation,
+    pub mod_freq_hz: u32,
+    pub am_depth_percent: u32,
+    pub fm_deviation_hz: u32,
+    /// CAL port reference frequency in MHz (`0` = off, or `1, 2, 3, 4, 10, 15, 30`).
+    pub cal_output_mhz: u32,
+}
+
+impl Default for SignalGenState {
+    fn default() -> Self {
+        Self {
+            mode: OperatingModeKind::SpectrumAnalyzer,
+            rf_output_enabled: false,
+            frequency_hz: 10_000_000,
+            level_dbm: -30.0,
+            modulation: SignalModulation::Off,
+            mod_freq_hz: 1000,
+            am_depth_percent: 50,
+            fm_deviation_hz: 3000,
+            cal_output_mhz: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SignalGenUpdate {
+    pub frequency_hz: u64,
+    pub level_dbm: f32,
+    pub modulation: SignalModulation,
+    pub mod_freq_hz: u32,
+    pub am_depth_percent: u32,
+    pub fm_deviation_hz: u32,
+}
+
 #[derive(Debug, Error)]
 pub enum TinySaError {
     #[error("serial transport error: {0}")]
@@ -75,6 +128,7 @@ pub enum TinySaError {
 pub struct TinySaDriver<S: Read + Write> {
     shell: ChibiShell<S>,
     profile: TinySaProfile,
+    siggen: SignalGenState,
 }
 
 impl TinySaDriver<Box<dyn SerialPort>> {
@@ -92,11 +146,19 @@ impl<S: Read + Write> TinySaDriver<S> {
         let info_reply = shell.exec_text("info")?;
 
         let profile = parse_profile(&ver_reply.text, &info_reply.text)?;
-        Ok(Self { shell, profile })
+        Ok(Self {
+            shell,
+            profile,
+            siggen: SignalGenState::default(),
+        })
     }
 
     pub fn profile(&self) -> &TinySaProfile {
         &self.profile
+    }
+
+    pub fn signal_gen_state(&self) -> SignalGenState {
+        self.siggen
     }
 
     /// Refresh `version` and `info` metadata from the device.
@@ -415,6 +477,279 @@ impl<S: Read + Write> TinySaDriver<S> {
         let deleted = reply.text.contains(" OK");
         Ok((deleted, reply.text))
     }
+
+    // ========================================================================
+    // Signal Generator & Calibration Output Controls
+    // ========================================================================
+
+    /// Switch between Spectrum Analyzer (`input`) and Signal Generator (`output`) modes.
+    ///
+    /// **Firmware Timing & RF Safety (`tinySA4`):**
+    /// 1. In output mode, the firmware only services `CMD_WAIT_MUTEX` commands (`mode`, `sweep`,
+    ///    `level`, `pause`) between ~20 s generator sweeps unless `pause` is active.
+    /// 2. Immediate non-mutex setters (`output`, `modulation`, `caloutput`, `leveloffset`) set
+    ///    `dirty = true`; sending a mutex-waited command within a few ms causes the firmware to
+    ///    drop/stall it for ~20 s, so we wait `IMMEDIATE_SETTER_SETTLE` (420 ms) after them.
+    pub fn set_operating_mode(
+        &mut self,
+        mode: OperatingModeKind,
+    ) -> Result<SignalGenState, TinySaError> {
+        let mode_timeout = Duration::from_secs(25);
+
+        match mode {
+            OperatingModeKind::SpectrumAnalyzer => {
+                if self.siggen.mode == OperatingModeKind::SignalGenerator
+                    || self.siggen.rf_output_enabled
+                {
+                    let _ = self.shell.exec_text("output off")?;
+                    settle_immediate_setter();
+                }
+                self.siggen.rf_output_enabled = false;
+                let _ = self.shell.exec_text_with_timeout("pause", mode_timeout)?;
+                let reply = self
+                    .shell
+                    .exec_text_with_timeout("mode low input", mode_timeout)?;
+                check_device_status_error(&reply.text)?;
+                let _ = self.shell.exec_text("resume")?;
+            }
+            OperatingModeKind::SignalGenerator => {
+                // Pause current analyzer sweep first so `mode` acquires the firmware sweep mutex immediately.
+                let _ = self.shell.exec_text_with_timeout("pause", mode_timeout)?;
+
+                let cmd = match self.profile.kind {
+                    TinySaKind::Ultra => "mode low output",
+                    TinySaKind::Basic => {
+                        if self.siggen.frequency_hz > 350_000_000 {
+                            "mode high output"
+                        } else {
+                            "mode low output"
+                        }
+                    }
+                };
+                let reply = self.shell.exec_text_with_timeout(cmd, mode_timeout)?;
+                check_device_status_error(&reply.text)?;
+
+                // Pause output sweep immediately so subsequent `sweep cw` / `level` calls execute instantaneously,
+                // then ensure RF output is muted (`output off`) and let the immediate setter settle.
+                let _ = self.shell.exec_text_with_timeout("pause", mode_timeout)?;
+                let _ = self.shell.exec_text("output off")?;
+                settle_immediate_setter();
+                self.siggen.rf_output_enabled = false;
+            }
+        }
+
+        self.siggen.mode = mode;
+        Ok(self.siggen)
+    }
+
+    /// Configure Signal Generator frequency, level (dBm), and optional AM/FM modulation.
+    ///
+    /// Automatically switches into Signal Generator mode (with `output off`) if currently in
+    /// Spectrum Analyzer mode. If RF output was already enabled by the user, it remains enabled.
+    pub fn configure_signal_gen(
+        &mut self,
+        cfg: SignalGenUpdate,
+    ) -> Result<SignalGenState, TinySaError> {
+        let max_freq_hz = match self.profile.kind {
+            TinySaKind::Ultra => 7_500_000_000,
+            TinySaKind::Basic => 960_000_000,
+        };
+        if cfg.frequency_hz < 100_000 || cfg.frequency_hz > max_freq_hz {
+            return Err(TinySaError::InvalidParameter(format!(
+                "generator frequency {} Hz out of range (100 kHz .. {} MHz)",
+                cfg.frequency_hz,
+                max_freq_hz / 1_000_000
+            )));
+        }
+
+        let (min_lvl, max_lvl) = match self.profile.kind {
+            TinySaKind::Ultra => (-76.0_f32, -6.0_f32),
+            TinySaKind::Basic => (-76.0_f32, 13.0_f32),
+        };
+        if cfg.level_dbm < min_lvl || cfg.level_dbm > max_lvl {
+            return Err(TinySaError::InvalidParameter(format!(
+                "output level {:.1} dBm out of range ({min_lvl:.1} .. {max_lvl:.1} dBm)",
+                cfg.level_dbm
+            )));
+        }
+
+        let mod_freq = if cfg.mod_freq_hz == 0 {
+            1000
+        } else {
+            cfg.mod_freq_hz
+        };
+        if cfg.modulation != SignalModulation::Off && !(100..=6000).contains(&mod_freq) {
+            return Err(TinySaError::InvalidParameter(format!(
+                "modulation audio frequency {mod_freq} Hz out of range (100..=6000 Hz)"
+            )));
+        }
+
+        let am_depth = if cfg.am_depth_percent == 0 {
+            50
+        } else {
+            cfg.am_depth_percent.clamp(10, 100)
+        };
+        let fm_dev = if cfg.fm_deviation_hz == 0 {
+            3000
+        } else {
+            cfg.fm_deviation_hz.clamp(100, 200_000)
+        };
+
+        let was_rf_on = self.siggen.rf_output_enabled;
+        let mode_timeout = Duration::from_secs(25);
+
+        // Enter output mode (paused + muted) or pause active output sweep before modifying settings.
+        if self.siggen.mode != OperatingModeKind::SignalGenerator {
+            self.siggen.frequency_hz = cfg.frequency_hz;
+            self.set_operating_mode(OperatingModeKind::SignalGenerator)?;
+        } else {
+            let _ = self.shell.exec_text_with_timeout("pause", mode_timeout)?;
+            if self.profile.kind == TinySaKind::Basic {
+                let was_high = self.siggen.frequency_hz > 350_000_000;
+                let now_high = cfg.frequency_hz > 350_000_000;
+                if was_high != now_high {
+                    let mode_cmd = if now_high {
+                        "mode high output"
+                    } else {
+                        "mode low output"
+                    };
+                    let r = self.shell.exec_text_with_timeout(mode_cmd, mode_timeout)?;
+                    check_device_status_error(&r.text)?;
+                    let _ = self.shell.exec_text_with_timeout("pause", mode_timeout)?;
+                }
+            }
+        }
+
+        // 1. Set CW carrier frequency (`sweep cw <hz>` executes immediately while paused).
+        let freq_cmd = format!("sweep cw {}", cfg.frequency_hz);
+        let r = self.shell.exec_text_with_timeout(&freq_cmd, mode_timeout)?;
+        check_device_status_error(&r.text)?;
+        self.siggen.frequency_hz = cfg.frequency_hz;
+
+        // 2. Set output level in dBm (`level <val>` executes immediately while paused).
+        let lvl_cmd = if (cfg.level_dbm - cfg.level_dbm.round()).abs() < 1e-3 {
+            format!("level {}", cfg.level_dbm.round() as i32)
+        } else {
+            format!("level {:.1}", cfg.level_dbm)
+        };
+        let r = self.shell.exec_text_with_timeout(&lvl_cmd, mode_timeout)?;
+        check_device_status_error(&r.text)?;
+        self.siggen.level_dbm = cfg.level_dbm;
+
+        // 3. Configure modulation (`modulation` is an immediate setter -> settle afterwards).
+        match cfg.modulation {
+            SignalModulation::Off => {
+                let r = self.shell.exec_text("modulation off")?;
+                check_device_status_error(&r.text)?;
+            }
+            SignalModulation::Am => {
+                let r = self.shell.exec_text("modulation am")?;
+                check_device_status_error(&r.text)?;
+                let r = self.shell.exec_text(&format!("modulation freq {mod_freq}"))?;
+                check_device_status_error(&r.text)?;
+                if self.profile.kind == TinySaKind::Ultra {
+                    let r = self
+                        .shell
+                        .exec_text(&format!("modulation depth {am_depth}"))?;
+                    check_device_status_error(&r.text)?;
+                }
+            }
+            SignalModulation::Fm => match self.profile.kind {
+                TinySaKind::Ultra => {
+                    let r = self.shell.exec_text("modulation fm")?;
+                    check_device_status_error(&r.text)?;
+                    let r = self.shell.exec_text(&format!("modulation freq {mod_freq}"))?;
+                    check_device_status_error(&r.text)?;
+                    let r = self
+                        .shell
+                        .exec_text(&format!("modulation deviation {fm_dev}"))?;
+                    check_device_status_error(&r.text)?;
+                }
+                TinySaKind::Basic => {
+                    let fm_kind = if fm_dev <= 10_000 { "nfm" } else { "wfm" };
+                    let r = self.shell.exec_text(&format!("modulation {fm_kind}"))?;
+                    check_device_status_error(&r.text)?;
+                    let r = self.shell.exec_text(&format!("modulation freq {mod_freq}"))?;
+                    check_device_status_error(&r.text)?;
+                }
+            },
+        }
+        settle_immediate_setter();
+
+        self.siggen.modulation = cfg.modulation;
+        self.siggen.mod_freq_hz = mod_freq;
+        self.siggen.am_depth_percent = am_depth;
+        self.siggen.fm_deviation_hz = fm_dev;
+
+        // 4. Preserve explicit output state (`off` unless user already turned RF on).
+        let out_cmd = if was_rf_on { "output on" } else { "output off" };
+        let r = self.shell.exec_text(out_cmd)?;
+        check_device_status_error(&r.text)?;
+        settle_immediate_setter();
+        self.siggen.rf_output_enabled = was_rf_on;
+
+        if was_rf_on {
+            let _ = self.shell.exec_text_with_timeout("resume", mode_timeout)?;
+        }
+
+        Ok(self.siggen)
+    }
+
+    /// Explicitly enable or disable RF generator output (`output on` / `output off`).
+    pub fn set_rf_output(&mut self, enabled: bool) -> Result<SignalGenState, TinySaError> {
+        let mode_timeout = Duration::from_secs(25);
+        if enabled && self.siggen.mode != OperatingModeKind::SignalGenerator {
+            let current = self.siggen;
+            self.configure_signal_gen(SignalGenUpdate {
+                frequency_hz: current.frequency_hz,
+                level_dbm: current.level_dbm,
+                modulation: current.modulation,
+                mod_freq_hz: current.mod_freq_hz,
+                am_depth_percent: current.am_depth_percent,
+                fm_deviation_hz: current.fm_deviation_hz,
+            })?;
+        }
+
+        let cmd = if enabled { "output on" } else { "output off" };
+        let reply = self.shell.exec_text(cmd)?;
+        check_device_status_error(&reply.text)?;
+        settle_immediate_setter();
+        self.siggen.rf_output_enabled = enabled;
+
+        if self.siggen.mode == OperatingModeKind::SignalGenerator {
+            let sweep_state = if enabled { "resume" } else { "pause" };
+            let _ = self
+                .shell
+                .exec_text_with_timeout(sweep_state, mode_timeout)?;
+        }
+
+        Ok(self.siggen)
+    }
+
+    /// Configure the CAL SMA port reference square-wave output (`caloutput off|30|15|10|4|3|2|1`).
+    /// Pass `0` to turn calibration output off.
+    pub fn set_cal_output(&mut self, frequency_mhz: u32) -> Result<SignalGenState, TinySaError> {
+        let cmd = match frequency_mhz {
+            0 => "caloutput off".to_string(),
+            1 | 2 | 3 | 4 | 10 | 15 | 30 => format!("caloutput {frequency_mhz}"),
+            other => {
+                return Err(TinySaError::InvalidParameter(format!(
+                    "unsupported caloutput frequency {other} MHz (allowed: 0=off, 1, 2, 3, 4, 10, 15, 30)"
+                )))
+            }
+        };
+
+        let reply = self.shell.exec_text(&cmd)?;
+        check_device_status_error(&reply.text)?;
+        settle_immediate_setter();
+        self.siggen.cal_output_mhz = frequency_mhz;
+        Ok(self.siggen)
+    }
+}
+
+fn settle_immediate_setter() {
+    #[cfg(not(test))]
+    std::thread::sleep(Duration::from_millis(420));
 }
 
 fn check_device_status_error(reply: &str) -> Result<(), TinySaError> {
@@ -600,5 +935,116 @@ mod tests {
             driver.raw_command("scanraw 1000000 2000000 10"),
             Err(TinySaError::BinaryCommandDisallowed(_))
         ));
+    }
+
+    #[test]
+    fn signal_generator_enforces_rf_off_safety_transitions() {
+        use std::sync::{Arc, Mutex};
+
+        struct RecordingDevice {
+            rx: VecDeque<u8>,
+            line_buf: Vec<u8>,
+            sent: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl Read for RecordingDevice {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.rx.len());
+                for slot in &mut buf[..n] {
+                    *slot = self.rx.pop_front().unwrap();
+                }
+                Ok(n)
+            }
+        }
+
+        impl Write for RecordingDevice {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                for &b in buf {
+                    if b == b'\r' {
+                        let cmd = String::from_utf8_lossy(&self.line_buf).to_string();
+                        self.line_buf.clear();
+                        self.sent.lock().unwrap().push(cmd.clone());
+                        self.rx.extend(cmd.as_bytes());
+                        self.rx.extend(b"\r\n");
+                        match cmd.as_str() {
+                            "version" => {
+                                self.rx
+                                    .extend(b"tinySA4_v1.4-202\r\nHW Version:V0.4.5.1.1\r\nch> ");
+                            }
+                            "info" => {
+                                self.rx.extend(b"tinySA ULTRA ZS405\r\nch> ");
+                            }
+                            _ => {
+                                self.rx.extend(b"ch> ");
+                            }
+                        }
+                    } else if b != b'\n' {
+                        self.line_buf.push(b);
+                    }
+                }
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let dev = RecordingDevice {
+            rx: VecDeque::new(),
+            line_buf: Vec::new(),
+            sent: sent.clone(),
+        };
+
+        let shell = ChibiShell::new(dev, Duration::from_secs(1));
+        let mut driver = TinySaDriver::from_shell(shell).unwrap();
+        sent.lock().unwrap().clear();
+
+        // Configure 145.5 MHz FM generator -> must enter generator mode with output OFF!
+        let st = driver
+            .configure_signal_gen(SignalGenUpdate {
+                frequency_hz: 145_500_000,
+                level_dbm: -35.0,
+                modulation: SignalModulation::Fm,
+                mod_freq_hz: 1000,
+                am_depth_percent: 50,
+                fm_deviation_hz: 3000,
+            })
+            .unwrap();
+        assert_eq!(st.mode, OperatingModeKind::SignalGenerator);
+        assert!(!st.rf_output_enabled);
+
+        // Explicitly enable RF output, then return to Spectrum Analyzer -> must send `output off` first!
+        let st = driver.set_rf_output(true).unwrap();
+        assert!(st.rf_output_enabled);
+
+        let st = driver
+            .set_operating_mode(OperatingModeKind::SpectrumAnalyzer)
+            .unwrap();
+        assert_eq!(st.mode, OperatingModeKind::SpectrumAnalyzer);
+        assert!(!st.rf_output_enabled);
+
+        let cmds = sent.lock().unwrap().clone();
+        assert_eq!(
+            cmds,
+            vec![
+                "pause",
+                "mode low output",
+                "pause",
+                "output off",
+                "sweep cw 145500000",
+                "level -35",
+                "modulation fm",
+                "modulation freq 1000",
+                "modulation deviation 3000",
+                "output off",
+                "output on",
+                "resume",
+                "output off",
+                "pause",
+                "mode low input",
+                "resume",
+            ]
+        );
     }
 }

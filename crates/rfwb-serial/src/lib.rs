@@ -181,14 +181,15 @@ impl<S: Read + Write> ChibiShell<S> {
     /// Synchronize with the `ch> ` prompt by sending an empty carriage return and draining stale output.
     pub fn sync_prompt(&mut self) -> Result<(), SerialError> {
         self.rx_buf.clear();
+        // Note: Do NOT call `stream.flush()` here — on Linux `serialport::TTYPort`, `write_all`
+        // already issues a direct unbuffered `write(2)` syscall, whereas `flush()` calls POSIX
+        // `tcdrain(3)` which blocks indefinitely with no timeout if a USB CDC endpoint stalls.
         self.stream.write_all(b"\r")?;
-        self.stream.flush()?;
         match self.read_until_prompt(Duration::from_secs(2)) {
             Ok(_) => Ok(()),
             Err(SerialError::Timeout { .. }) => {
                 // Retry once in case a previous partial line was sitting in firmware RX.
                 self.stream.write_all(b"\r")?;
-                self.stream.flush()?;
                 let _ = self.read_until_prompt(self.default_timeout)?;
                 Ok(())
             }
@@ -215,7 +216,6 @@ impl<S: Read + Write> ChibiShell<S> {
         debug!(command = trimmed, "sending ChibiOS text command");
         self.stream.write_all(trimmed.as_bytes())?;
         self.stream.write_all(b"\r")?;
-        self.stream.flush()?;
 
         let raw = self.read_until_prompt(timeout)?;
         let text_lossy = String::from_utf8_lossy(&raw);
@@ -270,7 +270,6 @@ impl<S: Read + Write> ChibiShell<S> {
         debug!(command = %cmd, "starting binary SD file read");
         self.stream.write_all(cmd.as_bytes())?;
         self.stream.write_all(b"\r")?;
-        self.stream.flush()?;
 
         // Consume echoed command line (`sd_read <filename>\r\n`).
         let _echo = self.read_line(timeout)?;
@@ -324,7 +323,6 @@ impl<S: Read + Write> ChibiShell<S> {
         debug!(command = %cmd, "starting binary scanraw");
         self.stream.write_all(cmd.as_bytes())?;
         self.stream.write_all(b"\r")?;
-        self.stream.flush()?;
 
         let _echo = self.read_line(timeout)?;
 
@@ -375,7 +373,6 @@ impl<S: Read + Write> ChibiShell<S> {
     ) -> Result<Vec<u8>, SerialError> {
         debug!(expected_bytes, "starting binary screen capture");
         self.stream.write_all(b"capture\r")?;
-        self.stream.flush()?;
 
         let _echo = self.read_line(timeout)?;
 

@@ -27,6 +27,19 @@ enum TinySaModel {
   TINY_SA_MODEL_ULTRA = 2;      // ZS405 / ZS406 / ZS407 (4.0", 450 pts, SD card)
 }
 
+enum OperatingMode {
+  OPERATING_MODE_UNSPECIFIED = 0;
+  OPERATING_MODE_SPECTRUM_ANALYZER = 1;
+  OPERATING_MODE_SIGNAL_GENERATOR = 2;
+}
+
+enum ModulationType {
+  MODULATION_TYPE_UNSPECIFIED = 0;
+  MODULATION_TYPE_OFF = 1;
+  MODULATION_TYPE_AM = 2;
+  MODULATION_TYPE_FM = 3;
+}
+
 enum ErrorCode {
   ERROR_CODE_UNSPECIFIED = 0;
   ERROR_CODE_INVALID_ARGUMENT = 1;
@@ -66,10 +79,12 @@ message DeviceSummary {
   string firmware_version = 6;
   string hardware_version = 7;
   bool supports_storage = 8;
+  bool stream_active = 9;
+  OperatingMode operating_mode = 10;
+  bool rf_output_enabled = 11;
 }
 
 message ListPortsRequest {
-  // If true, include all serial ports on the host, not only known RF VID/PIDs.
   bool include_unknown = 1;
 }
 
@@ -78,11 +93,8 @@ message ListPortsResponse {
 }
 
 message ConnectDeviceRequest {
-  // Optional logical ID (e.g., "ultra0"). Auto-generated if empty.
   string device_id = 1;
-  // Serial device path (e.g., "/dev/ttyACM0"). If empty, connects first discovered RF device.
   string port_path = 2;
-  // Optional explicit driver selection; auto-probed if UNSPECIFIED.
   InstrumentKind kind = 3;
 }
 
@@ -105,7 +117,6 @@ message ListDevicesResponse {
 }
 
 message GetDeviceInfoRequest {
-  // Uses the sole connected device if empty.
   string device_id = 1;
 }
 
@@ -141,7 +152,6 @@ message StorageFileEntry {
 
 message StorageListRequest {
   string device_id = 1;
-  // Optional glob pattern such as "*.bmp" or "*.csv". Defaults to "*.*".
   string pattern = 2;
 }
 
@@ -170,7 +180,7 @@ message StorageDeleteResponse {
 }
 
 // ============================================================================
-// TinySA Control & Measurement
+// TinySA Spectrum Analyzer Control & Measurement
 // ============================================================================
 
 message SweepConfig {
@@ -191,7 +201,6 @@ message SetSweepRequest {
   string device_id = 1;
   uint64 start_hz = 2;
   uint64 stop_hz = 3;
-  // 0 keeps the current point count.
   uint32 points = 4;
 }
 
@@ -202,7 +211,6 @@ message SetSweepResponse {
 message SetAttenuationRequest {
   string device_id = 1;
   bool auto_mode = 2;
-  // 0..31 dB when auto_mode is false.
   uint32 attenuation_db = 3;
 }
 
@@ -218,7 +226,6 @@ message SetLnaResponse {}
 message SetRbwRequest {
   string device_id = 1;
   bool auto_mode = 2;
-  // Target RBW in kHz (or fractional kHz via Hz if needed; TinySA shell takes kHz e.g. 3..850 or 0.2).
   float rbw_khz = 3;
 }
 
@@ -233,9 +240,7 @@ message SetPausedResponse {}
 
 message SetRemoteUiRequest {
   string device_id = 1;
-  // True = `ui on` (enable device LCD drawing); False = `ui off` (fast remote-only mode).
   bool ui_enabled = 2;
-  // Optional banner line shown on TinySA Ultra screen while `ui off`.
   string banner_text = 3;
 }
 
@@ -246,7 +251,6 @@ message ScanRequest {
   uint64 start_hz = 2;
   uint64 stop_hz = 3;
   uint32 points = 4;
-  // Also broadcast the acquired SweepFrame on the NNG PUB socket.
   bool publish_stream = 5;
 }
 
@@ -269,6 +273,117 @@ message CaptureScreenResponse {
   uint32 height = 2;
   PixelFormat pixel_format = 3;
   bytes pixels = 4;
+}
+
+// ============================================================================
+// Continuous Background Sweep Streaming
+// ============================================================================
+
+message StreamStatus {
+  bool active = 1;
+  uint64 start_hz = 2;
+  uint64 stop_hz = 3;
+  uint32 points = 4;
+  uint32 interval_ms = 5;
+  uint64 frames_published = 6;
+}
+
+message StartStreamRequest {
+  string device_id = 1;
+  // If start_hz and stop_hz are 0, uses the device's current sweep settings.
+  uint64 start_hz = 2;
+  uint64 stop_hz = 3;
+  // If 0, uses the model's default point count (450 on Ultra, 290 on Basic).
+  uint32 points = 4;
+  // Optional delay between consecutive sweeps in milliseconds (0 = continuous back-to-back).
+  uint32 interval_ms = 5;
+}
+
+message StartStreamResponse {
+  StreamStatus status = 1;
+}
+
+message StopStreamRequest {
+  string device_id = 1;
+}
+
+message StopStreamResponse {
+  StreamStatus status = 1;
+}
+
+message GetStreamStatusRequest {
+  string device_id = 1;
+}
+
+message GetStreamStatusResponse {
+  StreamStatus status = 1;
+}
+
+// ============================================================================
+// TinySA Signal Generator & Calibration Output Controls
+// ============================================================================
+
+message SignalGenStatus {
+  OperatingMode mode = 1;
+  bool rf_output_enabled = 2;
+  uint64 frequency_hz = 3;
+  float level_dbm = 4;
+  ModulationType modulation = 5;
+  uint32 mod_freq_hz = 6;
+  uint32 am_depth_percent = 7;
+  uint32 fm_deviation_hz = 8;
+  // 0 = off, or 1, 2, 3, 4, 10, 15, 30 (MHz) on CAL port.
+  uint32 cal_output_mhz = 9;
+}
+
+message SetOperatingModeRequest {
+  string device_id = 1;
+  OperatingMode mode = 2;
+}
+
+message SetOperatingModeResponse {
+  SignalGenStatus status = 1;
+}
+
+message ConfigureSignalGenRequest {
+  string device_id = 1;
+  uint64 frequency_hz = 2;
+  float level_dbm = 3;
+  ModulationType modulation = 4;
+  uint32 mod_freq_hz = 5;
+  uint32 am_depth_percent = 6;
+  uint32 fm_deviation_hz = 7;
+}
+
+message ConfigureSignalGenResponse {
+  SignalGenStatus status = 1;
+}
+
+message SetRfOutputRequest {
+  string device_id = 1;
+  bool enabled = 2;
+}
+
+message SetRfOutputResponse {
+  SignalGenStatus status = 1;
+}
+
+message GetSignalGenStatusRequest {
+  string device_id = 1;
+}
+
+message GetSignalGenStatusResponse {
+  SignalGenStatus status = 1;
+}
+
+message SetCalOutputRequest {
+  string device_id = 1;
+  // 0 = off, or 1, 2, 3, 4, 10, 15, 30 (MHz).
+  uint32 frequency_mhz = 2;
+}
+
+message SetCalOutputResponse {
+  SignalGenStatus status = 1;
 }
 
 // ============================================================================
@@ -299,7 +414,7 @@ message RpcRequest {
     StorageReadRequest storage_read = 31;
     StorageDeleteRequest storage_delete = 32;
 
-    // TinySA controls & acquisition
+    // TinySA Spectrum Analyzer controls & acquisition
     GetSweepRequest get_sweep = 50;
     SetSweepRequest set_sweep = 51;
     SetAttenuationRequest set_attenuation = 52;
@@ -309,6 +424,18 @@ message RpcRequest {
     SetRemoteUiRequest set_remote_ui = 56;
     ScanRequest scan = 57;
     CaptureScreenRequest capture_screen = 58;
+
+    // Continuous background sweep streaming
+    StartStreamRequest start_stream = 70;
+    StopStreamRequest stop_stream = 71;
+    GetStreamStatusRequest get_stream_status = 72;
+
+    // Signal Generator & CAL output
+    SetOperatingModeRequest set_operating_mode = 80;
+    ConfigureSignalGenRequest configure_signal_gen = 81;
+    SetRfOutputRequest set_rf_output = 82;
+    GetSignalGenStatusRequest get_signal_gen_status = 83;
+    SetCalOutputRequest set_cal_output = 84;
   }
 }
 
@@ -339,6 +466,16 @@ message RpcResponse {
     SetRemoteUiResponse set_remote_ui = 56;
     ScanResponse scan = 57;
     CaptureScreenResponse capture_screen = 58;
+
+    StartStreamResponse start_stream = 70;
+    StopStreamResponse stop_stream = 71;
+    GetStreamStatusResponse get_stream_status = 72;
+
+    SetOperatingModeResponse set_operating_mode = 80;
+    ConfigureSignalGenResponse configure_signal_gen = 81;
+    SetRfOutputResponse set_rf_output = 82;
+    GetSignalGenStatusResponse get_signal_gen_status = 83;
+    SetCalOutputResponse set_cal_output = 84;
   }
 }
 
@@ -352,6 +489,7 @@ message SweepFrame {
   uint64 start_hz = 3;
   uint64 stop_hz = 4;
   repeated float levels_dbm = 5;
+  uint64 sequence = 6;
 }
 
 message DeviceStateEvent {
@@ -359,6 +497,9 @@ message DeviceStateEvent {
   bool connected = 2;
   bool ui_resumed = 3;
   string message = 4;
+  bool stream_active = 5;
+  OperatingMode operating_mode = 6;
+  bool rf_output_enabled = 7;
 }
 
 message StreamEvent {
