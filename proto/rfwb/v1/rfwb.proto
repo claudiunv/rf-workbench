@@ -23,8 +23,8 @@ enum InstrumentKind {
 
 enum TinySaModel {
   TINY_SA_MODEL_UNSPECIFIED = 0;
-  TINY_SA_MODEL_BASIC = 1;      // ZS304 (2.8", 290 pts)
-  TINY_SA_MODEL_ULTRA = 2;      // ZS405 / ZS406 / ZS407 (4.0", 450 pts, SD card)
+  TINY_SA_MODEL_BASIC = 1;      // ZS304 (2.8", 290 pts, 4 markers)
+  TINY_SA_MODEL_ULTRA = 2;      // ZS405 / ZS406 / ZS407 (4.0", 450 pts, 8 markers, SD card)
 }
 
 enum OperatingMode {
@@ -38,6 +38,18 @@ enum ModulationType {
   MODULATION_TYPE_OFF = 1;
   MODULATION_TYPE_AM = 2;
   MODULATION_TYPE_FM = 3;
+}
+
+// Display & measurement level units matching TinySA firmware (`LEVEL -> UNIT`).
+enum LevelUnit {
+  LEVEL_UNIT_UNSPECIFIED = 0;
+  LEVEL_UNIT_DBM = 1;
+  LEVEL_UNIT_DBMV = 2;
+  LEVEL_UNIT_DBUV = 3;
+  LEVEL_UNIT_VRMS = 4;
+  LEVEL_UNIT_VPP = 5;
+  LEVEL_UNIT_WATT = 6;
+  LEVEL_UNIT_RAW = 7;
 }
 
 enum ErrorCode {
@@ -82,6 +94,8 @@ message DeviceSummary {
   bool stream_active = 9;
   OperatingMode operating_mode = 10;
   bool rf_output_enabled = 11;
+  LevelUnit active_unit = 12;
+  uint32 max_markers = 13;
 }
 
 message ListPortsRequest {
@@ -180,7 +194,7 @@ message StorageDeleteResponse {
 }
 
 // ============================================================================
-// TinySA Spectrum Analyzer Control & Measurement
+// TinySA Spectrum Analyzer Control, Units & Hardware Markers
 // ============================================================================
 
 message SweepConfig {
@@ -275,6 +289,78 @@ message CaptureScreenResponse {
   bytes pixels = 4;
 }
 
+// Level Unit Selection (`trace dBm|dBmV|dBuV|V|Vpp|W|RAW`)
+message SetLevelUnitRequest {
+  string device_id = 1;
+  LevelUnit unit = 2;
+}
+
+message SetLevelUnitResponse {
+  LevelUnit unit = 1;
+}
+
+message GetLevelUnitRequest {
+  string device_id = 1;
+}
+
+message GetLevelUnitResponse {
+  LevelUnit unit = 1;
+}
+
+// Hardware Device Markers (`marker` command on TinySA: 1..4 Basic, 1..8 Ultra)
+message DeviceMarkerEntry {
+  uint32 marker_id = 1;
+  uint32 point_index = 2;
+  uint64 frequency_hz = 3;
+  // Value reported by the device in its currently active `trace` unit.
+  float value_in_device_unit = 4;
+}
+
+enum DeviceMarkerAction {
+  DEVICE_MARKER_ACTION_UNSPECIFIED = 0;
+  DEVICE_MARKER_ACTION_ON = 1;
+  DEVICE_MARKER_ACTION_OFF = 2;
+  DEVICE_MARKER_ACTION_PEAK = 3;
+  DEVICE_MARKER_ACTION_SET_FREQ = 4;
+  DEVICE_MARKER_ACTION_TRACKING = 5;
+  DEVICE_MARKER_ACTION_NOISE = 6;
+  DEVICE_MARKER_ACTION_DELTA = 7;
+  DEVICE_MARKER_ACTION_DELTA_OFF = 8;
+}
+
+message GetDeviceMarkersRequest {
+  string device_id = 1;
+}
+
+message GetDeviceMarkersResponse {
+  repeated DeviceMarkerEntry markers = 1;
+  LevelUnit device_unit = 2;
+}
+
+message SetDeviceMarkerRequest {
+  string device_id = 1;
+  // 1-based marker number (1..4 on Basic, 1..8 on Ultra).
+  uint32 marker_id = 2;
+  DeviceMarkerAction action = 3;
+  // Used when action == SET_FREQ.
+  uint64 frequency_hz = 4;
+  // Used when action == TRACKING or NOISE.
+  bool flag_enabled = 5;
+  // Used when action == DELTA (1-based reference marker ID).
+  uint32 delta_ref_id = 6;
+}
+
+message SetDeviceMarkerResponse {
+  repeated DeviceMarkerEntry markers = 1;
+  LevelUnit device_unit = 2;
+}
+
+message ClearDeviceMarkersRequest {
+  string device_id = 1;
+}
+
+message ClearDeviceMarkersResponse {}
+
 // ============================================================================
 // Continuous Background Sweep Streaming
 // ============================================================================
@@ -290,12 +376,9 @@ message StreamStatus {
 
 message StartStreamRequest {
   string device_id = 1;
-  // If start_hz and stop_hz are 0, uses the device's current sweep settings.
   uint64 start_hz = 2;
   uint64 stop_hz = 3;
-  // If 0, uses the model's default point count (450 on Ultra, 290 on Basic).
   uint32 points = 4;
-  // Optional delay between consecutive sweeps in milliseconds (0 = continuous back-to-back).
   uint32 interval_ms = 5;
 }
 
@@ -332,7 +415,6 @@ message SignalGenStatus {
   uint32 mod_freq_hz = 6;
   uint32 am_depth_percent = 7;
   uint32 fm_deviation_hz = 8;
-  // 0 = off, or 1, 2, 3, 4, 10, 15, 30 (MHz) on CAL port.
   uint32 cal_output_mhz = 9;
 }
 
@@ -378,7 +460,6 @@ message GetSignalGenStatusResponse {
 
 message SetCalOutputRequest {
   string device_id = 1;
-  // 0 = off, or 1, 2, 3, 4, 10, 15, 30 (MHz).
   uint32 frequency_mhz = 2;
 }
 
@@ -424,6 +505,11 @@ message RpcRequest {
     SetRemoteUiRequest set_remote_ui = 56;
     ScanRequest scan = 57;
     CaptureScreenRequest capture_screen = 58;
+    SetLevelUnitRequest set_level_unit = 59;
+    GetLevelUnitRequest get_level_unit = 60;
+    GetDeviceMarkersRequest get_device_markers = 61;
+    SetDeviceMarkerRequest set_device_marker = 62;
+    ClearDeviceMarkersRequest clear_device_markers = 63;
 
     // Continuous background sweep streaming
     StartStreamRequest start_stream = 70;
@@ -466,6 +552,11 @@ message RpcResponse {
     SetRemoteUiResponse set_remote_ui = 56;
     ScanResponse scan = 57;
     CaptureScreenResponse capture_screen = 58;
+    SetLevelUnitResponse set_level_unit = 59;
+    GetLevelUnitResponse get_level_unit = 60;
+    GetDeviceMarkersResponse get_device_markers = 61;
+    SetDeviceMarkerResponse set_device_marker = 62;
+    ClearDeviceMarkersResponse clear_device_markers = 63;
 
     StartStreamResponse start_stream = 70;
     StopStreamResponse stop_stream = 71;
@@ -488,8 +579,10 @@ message SweepFrame {
   uint64 timestamp_unix_ms = 2;
   uint64 start_hz = 3;
   uint64 stop_hz = 4;
+  // Calibrated dBm values (or uncalibrated RAW values when `is_raw` is true).
   repeated float levels_dbm = 5;
   uint64 sequence = 6;
+  bool is_raw = 7;
 }
 
 message DeviceStateEvent {
@@ -500,6 +593,7 @@ message DeviceStateEvent {
   bool stream_active = 5;
   OperatingMode operating_mode = 6;
   bool rf_output_enabled = 7;
+  LevelUnit active_unit = 8;
 }
 
 message StreamEvent {

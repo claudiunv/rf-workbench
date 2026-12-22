@@ -22,12 +22,59 @@ pub struct TinySaProfile {
     pub raw_version: String,
     pub raw_info: String,
     pub max_sweep_points: u32,
+    pub max_markers: u32,
     pub screen_width: u32,
     pub screen_height: u32,
     pub scanraw_dbm_offset: f32,
     pub supports_storage: bool,
     pub supports_lna: bool,
     pub supports_remote_ui: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TinySaUnit {
+    #[default]
+    Dbm,
+    Dbmv,
+    Dbuv,
+    Vrms,
+    Vpp,
+    Watt,
+    Raw,
+}
+
+impl TinySaUnit {
+    pub fn trace_word(self) -> &'static str {
+        match self {
+            Self::Dbm => "dBm",
+            Self::Dbmv => "dBmV",
+            Self::Dbuv => "dBuV",
+            Self::Vrms => "V",
+            Self::Vpp => "Vpp",
+            Self::Watt => "W",
+            Self::Raw => "RAW",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HwMarker {
+    pub id: u32,
+    pub point_index: u32,
+    pub frequency_hz: u64,
+    pub value: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum HwMarkerOp {
+    On,
+    Off,
+    Peak,
+    SetFreq(u64),
+    Tracking(bool),
+    Noise(bool),
+    Delta(u32),
+    DeltaOff,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,6 +176,7 @@ pub struct TinySaDriver<S: Read + Write> {
     shell: ChibiShell<S>,
     profile: TinySaProfile,
     siggen: SignalGenState,
+    active_unit: TinySaUnit,
 }
 
 impl TinySaDriver<Box<dyn SerialPort>> {
@@ -150,6 +198,7 @@ impl<S: Read + Write> TinySaDriver<S> {
             shell,
             profile,
             siggen: SignalGenState::default(),
+            active_unit: TinySaUnit::Dbm,
         })
     }
 
@@ -159,6 +208,10 @@ impl<S: Read + Write> TinySaDriver<S> {
 
     pub fn signal_gen_state(&self) -> SignalGenState {
         self.siggen
+    }
+
+    pub fn active_unit(&self) -> TinySaUnit {
+        self.active_unit
     }
 
     /// Refresh `version` and `info` metadata from the device.
@@ -745,6 +798,132 @@ impl<S: Read + Write> TinySaDriver<S> {
         self.siggen.cal_output_mhz = frequency_mhz;
         Ok(self.siggen)
     }
+
+    // ========================================================================
+    // Display Level Units & Hardware Device Markers (`trace <unit>`, `marker`)
+    // ========================================================================
+
+    /// Select the active measurement unit on the TinySA (`trace dBm|dBmV|dBuV|V|Vpp|W|RAW`).
+    ///
+    /// Selecting `TinySaUnit::Raw` instructs the TinySA firmware to skip calibration and level-offset
+    /// corrections during `scanraw` so raw detector RSSI values are returned; selecting any other
+    /// unit restores calibrated `scanraw` acquisition and sets the TinySA LCD display unit.
+    pub fn set_trace_unit(&mut self, unit: TinySaUnit) -> Result<TinySaUnit, TinySaError> {
+        let cmd = format!("trace {}", unit.trace_word());
+        let reply = self.shell.exec_text(&cmd)?;
+        check_device_status_error(&reply.text)?;
+        self.active_unit = unit;
+        Ok(self.active_unit)
+    }
+
+    /// Query all enabled hardware markers on the TinySA (`marker`).
+    pub fn get_markers(&mut self) -> Result<Vec<HwMarker>, TinySaError> {
+        let reply = self.shell.exec_text("marker")?;
+        check_device_status_error(&reply.text)?;
+
+        let mut markers = Vec::new();
+        for line in reply.text.lines() {
+            let line = line.trim();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 4 {
+                if let (Ok(id), Ok(point_index), Ok(frequency_hz), Ok(value)) = (
+                    parts[0].parse::<u32>(),
+                    parts[1].parse::<u32>(),
+                    parts[2].parse::<u64>(),
+                    parts[3].parse::<f32>(),
+                ) {
+                    markers.push(HwMarker {
+                        id,
+                        point_index,
+                        frequency_hz,
+                        value,
+                    });
+                }
+            }
+        }
+        Ok(markers)
+    }
+
+    /// Turn off all hardware markers on the TinySA (`marker off`).
+    pub fn clear_markers(&mut self) -> Result<(), TinySaError> {
+        let reply = self.shell.exec_text("marker off")?;
+        check_device_status_error(&reply.text)
+    }
+
+    /// Configure an individual hardware marker (`1..=4` on Basic, `1..=8` on Ultra) and return updated markers.
+    pub fn set_marker(
+        &mut self,
+        marker_id: u32,
+        op: HwMarkerOp,
+    ) -> Result<Vec<HwMarker>, TinySaError> {
+        if marker_id == 0 || marker_id > self.profile.max_markers {
+            return Err(TinySaError::InvalidParameter(format!(
+                "marker_id {marker_id} out of range (1..={})",
+                self.profile.max_markers
+            )));
+        }
+
+        match op {
+            HwMarkerOp::On => {
+                let r = self.shell.exec_text(&format!("marker {marker_id} on"))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::Off => {
+                let r = self.shell.exec_text(&format!("marker {marker_id} off"))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::Peak => {
+                let r = self.shell.exec_text(&format!("marker {marker_id} peak"))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::SetFreq(freq_hz) => {
+                let r = self
+                    .shell
+                    .exec_text(&format!("marker {marker_id} {freq_hz}"))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::Tracking(on) => {
+                let _ = self.shell.exec_text(&format!("marker {marker_id} on"))?;
+                let r = self.shell.exec_text(&format!(
+                    "marker {marker_id} tracking {}",
+                    if on { "on" } else { "off" }
+                ))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::Noise(on) => {
+                let _ = self.shell.exec_text(&format!("marker {marker_id} on"))?;
+                let r = self.shell.exec_text(&format!(
+                    "marker {marker_id} noise {}",
+                    if on { "on" } else { "off" }
+                ))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::Delta(ref_id) => {
+                if ref_id == 0 || ref_id > self.profile.max_markers {
+                    return Err(TinySaError::InvalidParameter(format!(
+                        "delta reference marker {ref_id} out of range (1..={})",
+                        self.profile.max_markers
+                    )));
+                }
+                let _ = self.shell.exec_text(&format!("marker {marker_id} on"))?;
+                let r = self
+                    .shell
+                    .exec_text(&format!("marker {marker_id} delta {ref_id}"))?;
+                check_device_status_error(&r.text)?;
+            }
+            HwMarkerOp::DeltaOff => {
+                let r = self
+                    .shell
+                    .exec_text(&format!("marker {marker_id} delta off"))?;
+                check_device_status_error(&r.text)?;
+            }
+        }
+
+        self.get_markers()
+    }
 }
 
 fn settle_immediate_setter() {
@@ -817,6 +996,7 @@ fn parse_profile(raw_version: &str, raw_info: &str) -> Result<TinySaProfile, Tin
             raw_version: raw_version.trim().to_string(),
             raw_info: raw_info.trim().to_string(),
             max_sweep_points: 450,
+            max_markers: 8,
             screen_width: 480,
             screen_height: 320,
             scanraw_dbm_offset: 174.0,
@@ -833,6 +1013,7 @@ fn parse_profile(raw_version: &str, raw_info: &str) -> Result<TinySaProfile, Tin
             raw_version: raw_version.trim().to_string(),
             raw_info: raw_info.trim().to_string(),
             max_sweep_points: 290,
+            max_markers: 4,
             screen_width: 320,
             screen_height: 240,
             scanraw_dbm_offset: 128.0,

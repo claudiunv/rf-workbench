@@ -5,12 +5,21 @@ use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Instant;
 
-use egui::{Color32, ColorImage, RichText, TextureHandle, TextureOptions};
-use egui_plot::{Legend, Line, MarkerShape, Plot, PlotPoints, Points};
+use egui::{Align2, Color32, ColorImage, RichText, TextureHandle, TextureOptions};
+use egui_plot::{
+    HLine, Legend, Line, LineStyle, MarkerShape, Plot, PlotPoint, PlotPoints, Points, Text, VLine,
+};
+use rfwb_proto::analysis::{
+    evaluate_markers, find_top_peaks, measure_am_depth, measure_channel_power,
+    measure_harmonics_thd, measure_ndb_bandwidth, measure_occupied_bw, measure_oip3,
+    measure_phase_noise, measure_snr, EvaluatedMarker, MarkerConfig, MarkerMode,
+    MarkerTraceSource, TraceSet, MAX_MARKERS,
+};
 use rfwb_proto::bmp::{decode_bmp_to_rgba8, encode_rgb888_to_bmp};
 use rfwb_proto::freq::{format_freq_compact, format_freq_hz, parse_freq_hz};
+use rfwb_proto::units::DisplayUnit;
 use rfwb_proto::v1::{
-    DeviceSummary, ModulationType, OperatingMode, PortDescriptor, StorageFileEntry,
+    DeviceSummary, LevelUnit, ModulationType, OperatingMode, PortDescriptor, StorageFileEntry,
 };
 
 use crate::waterfall::WaterfallBuffer;
@@ -23,6 +32,58 @@ enum ActiveTab {
     Storage,
     ScreenAndConsole,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutoMeasureMode {
+    Off,
+    HarmonicsThd,
+    ChannelPower,
+    OccupiedBw,
+    NdbBandwidth,
+    Snr,
+    Oip3,
+    AmDepth,
+    PhaseNoise,
+}
+
+impl AutoMeasureMode {
+    const ALL: [AutoMeasureMode; 9] = [
+        Self::Off,
+        Self::HarmonicsThd,
+        Self::ChannelPower,
+        Self::OccupiedBw,
+        Self::NdbBandwidth,
+        Self::Snr,
+        Self::Oip3,
+        Self::AmDepth,
+        Self::PhaseNoise,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::HarmonicsThd => "Harmonics & THD",
+            Self::ChannelPower => "Channel Power & ACPR",
+            Self::OccupiedBw => "Occupied Bandwidth (OBW)",
+            Self::NdbBandwidth => "-N dB Bandwidth & Q",
+            Self::Snr => "SNR & Noise Floor",
+            Self::Oip3 => "Two-Tone OIP3 / IMD3",
+            Self::AmDepth => "AM Modulation Depth",
+            Self::PhaseNoise => "Phase Noise @ Offset",
+        }
+    }
+}
+
+const MARKER_COLORS: [Color32; MAX_MARKERS] = [
+    Color32::from_rgb(255, 220, 55),  // M1 Gold
+    Color32::from_rgb(65, 225, 255),  // M2 Cyan
+    Color32::from_rgb(255, 115, 95),  // M3 Coral
+    Color32::from_rgb(195, 130, 255), // M4 Violet
+    Color32::from_rgb(145, 245, 85),  // M5 Lime
+    Color32::from_rgb(255, 165, 50),  // M6 Orange
+    Color32::from_rgb(255, 120, 200), // M7 Pink
+    Color32::from_rgb(120, 185, 255), // M8 Sky
+];
 
 const HAM_BAND_PRESETS: &[(&str, u64, u64)] = &[
     ("160m", 1_800_000, 2_000_000),
@@ -73,6 +134,11 @@ pub struct RfWorkbenchApp {
 
     active_tab: ActiveTab,
 
+    // Global Level Unit (`dBm`, `dBmV`, `dBµV`, `Vrms`, `Vpp`, `Watt`, `RAW`)
+    display_unit: DisplayUnit,
+    /// Optional override allowing logarithmic dB Y-axis plotting when viewing linear marker/measurement units.
+    keep_log_plot_for_linear_unit: bool,
+
     // Spectrum Analyzer controls & trace state
     start_freq_input: String,
     stop_freq_input: String,
@@ -94,12 +160,35 @@ pub struct RfWorkbenchApp {
     live_start_hz: u64,
     live_stop_hz: u64,
     live_levels: Vec<f32>,
+    live_is_raw: bool,
     max_hold_levels: Vec<f32>,
     min_hold_levels: Vec<f32>,
     ema_levels: Vec<f32>,
     live_seq: u64,
     last_frame_instant: Option<Instant>,
     measured_fps: f32,
+
+    // Multiple Markers (`M1 .. M8`) & Automated Measurements state
+    show_analysis_panel: bool,
+    markers: [MarkerConfig; MAX_MARKERS],
+    marker_freq_inputs: [String; MAX_MARKERS],
+    active_marker_idx: usize,
+    click_plot_moves_marker: bool,
+    show_marker_vlines: bool,
+
+    measure_mode: AutoMeasureMode,
+    meas_harm_f0_input: String,
+    meas_harm_max_order: u32,
+    meas_ch_center_input: String,
+    meas_ch_width_input: String,
+    meas_obw_percent: f64,
+    meas_bw_drop_db: f64,
+    meas_oip3_f1_input: String,
+    meas_oip3_f2_input: String,
+    meas_am_carrier_input: String,
+    meas_am_tone_input: String,
+    meas_pn_carrier_input: String,
+    meas_pn_offset_input: String,
 
     waterfall: WaterfallBuffer,
     waterfall_tex: Option<TextureHandle>,
@@ -140,6 +229,9 @@ impl RfWorkbenchApp {
             selected_device: String::new(),
         });
 
+        let markers = std::array::from_fn(|i| MarkerConfig::new(i + 1));
+        let marker_freq_inputs = std::array::from_fn(|_| "98M".to_string());
+
         Self {
             bridge,
             rpc_url,
@@ -155,6 +247,9 @@ impl RfWorkbenchApp {
             status_line: "Connecting to rfwbd over NNG...".into(),
             is_error_status: false,
             active_tab: ActiveTab::Spectrum,
+
+            display_unit: DisplayUnit::Dbm,
+            keep_log_plot_for_linear_unit: false,
 
             start_freq_input: "88M".into(),
             stop_freq_input: "108M".into(),
@@ -176,12 +271,34 @@ impl RfWorkbenchApp {
             live_start_hz: 88_000_000,
             live_stop_hz: 108_000_000,
             live_levels: Vec::new(),
+            live_is_raw: false,
             max_hold_levels: Vec::new(),
             min_hold_levels: Vec::new(),
             ema_levels: Vec::new(),
             live_seq: 0,
             last_frame_instant: None,
             measured_fps: 0.0,
+
+            show_analysis_panel: true,
+            markers,
+            marker_freq_inputs,
+            active_marker_idx: 0,
+            click_plot_moves_marker: false,
+            show_marker_vlines: false,
+
+            measure_mode: AutoMeasureMode::Off,
+            meas_harm_f0_input: String::new(),
+            meas_harm_max_order: 5,
+            meas_ch_center_input: String::new(),
+            meas_ch_width_input: String::new(),
+            meas_obw_percent: 99.0,
+            meas_bw_drop_db: 3.0,
+            meas_oip3_f1_input: String::new(),
+            meas_oip3_f2_input: String::new(),
+            meas_am_carrier_input: String::new(),
+            meas_am_tone_input: "1k".into(),
+            meas_pn_carrier_input: String::new(),
+            meas_pn_offset_input: "10k".into(),
 
             waterfall: WaterfallBuffer::new(160),
             waterfall_tex: None,
@@ -227,6 +344,21 @@ impl RfWorkbenchApp {
         self.ema_levels.clear();
     }
 
+    fn effective_rbw_hz(&self) -> f64 {
+        if let Ok(khz) = self.rbw_choice.parse::<f64>() {
+            if khz > 0.0 {
+                return khz * 1000.0;
+            }
+        }
+        // Estimate TinySA auto-RBW (~span / 150 clamped to 200 Hz .. 850 kHz).
+        let span = self.live_stop_hz.saturating_sub(self.live_start_hz) as f64;
+        if span > 0.0 {
+            (span / 150.0).clamp(200.0, 850_000.0)
+        } else {
+            10_000.0
+        }
+    }
+
     fn ingest_overview(&mut self, snap: OverviewSnapshot) {
         self.daemon_online = true;
         self.daemon_version = snap.daemon_version;
@@ -255,9 +387,14 @@ impl RfWorkbenchApp {
             self.raw_device_info = info.raw_info;
             if let Some(d) = info.device {
                 self.stream_active = d.stream_active;
-                self.operating_mode =
-                    OperatingMode::try_from(d.operating_mode).unwrap_or(OperatingMode::SpectrumAnalyzer);
+                self.operating_mode = OperatingMode::try_from(d.operating_mode)
+                    .unwrap_or(OperatingMode::SpectrumAnalyzer);
                 self.rf_output_enabled = d.rf_output_enabled;
+                if let Ok(lu) = LevelUnit::try_from(d.active_unit) {
+                    if lu != LevelUnit::Unspecified {
+                        self.display_unit = DisplayUnit::from_proto(lu);
+                    }
+                }
             }
         }
 
@@ -409,11 +546,13 @@ impl RfWorkbenchApp {
 
                     let span_changed = self.live_start_hz != frame.start_hz
                         || self.live_stop_hz != frame.stop_hz
-                        || self.live_levels.len() != frame.levels_dbm.len();
+                        || self.live_levels.len() != frame.levels_dbm.len()
+                        || self.live_is_raw != frame.is_raw;
 
                     self.live_start_hz = frame.start_hz;
                     self.live_stop_hz = frame.stop_hz;
                     self.live_seq = frame.sequence;
+                    self.live_is_raw = frame.is_raw;
 
                     if span_changed {
                         self.max_hold_levels = frame.levels_dbm.clone();
@@ -467,6 +606,11 @@ impl RfWorkbenchApp {
                         if let Ok(m) = OperatingMode::try_from(st.operating_mode) {
                             if m != OperatingMode::Unspecified {
                                 self.operating_mode = m;
+                            }
+                        }
+                        if let Ok(lu) = LevelUnit::try_from(st.active_unit) {
+                            if lu != LevelUnit::Unspecified {
+                                self.display_unit = DisplayUnit::from_proto(lu);
                             }
                         }
                         if !st.connected {
@@ -594,7 +738,6 @@ impl RfWorkbenchApp {
             }
         }
 
-        // Upload dirty waterfall image to GPU texture if updated this frame.
         if let Some(img) = self.waterfall.take_color_image_if_dirty() {
             if let Some(tex) = &mut self.waterfall_tex {
                 tex.set(img, TextureOptions::LINEAR);
@@ -606,7 +749,7 @@ impl RfWorkbenchApp {
     }
 
     // ========================================================================
-    // UI Panels
+    // Top Bar & Unit Switcher
     // ========================================================================
 
     fn render_top_bar(&mut self, ui: &mut egui::Ui) {
@@ -614,7 +757,6 @@ impl RfWorkbenchApp {
             ui.heading(RichText::new("RF Workbench").strong());
             ui.separator();
 
-            // Daemon online pill
             let (pill_text, pill_color) = if self.daemon_online {
                 (
                     format!("NNG ONLINE (v{})", self.daemon_version),
@@ -638,14 +780,13 @@ impl RfWorkbenchApp {
 
             ui.separator();
 
-            // Port discovery & Connect
             egui::ComboBox::from_id_salt("usb_port_combo")
                 .selected_text(if self.selected_port.is_empty() {
                     "(auto port)"
                 } else {
                     &self.selected_port
                 })
-                .width(135.0)
+                .width(125.0)
                 .show_ui(ui, |ui| {
                     ui.selectable_value(
                         &mut self.selected_port,
@@ -681,7 +822,7 @@ impl RfWorkbenchApp {
                 let prev_id = self.selected_device_id.clone();
                 egui::ComboBox::from_id_salt("active_device_combo")
                     .selected_text(current_label)
-                    .width(235.0)
+                    .width(220.0)
                     .show_ui(ui, |ui| {
                         for d in &self.devices {
                             ui.selectable_value(
@@ -704,7 +845,11 @@ impl RfWorkbenchApp {
                     } else {
                         Color32::from_rgb(130, 220, 150)
                     };
-                    ui.label(RichText::new(format!("🔋 {v:.2} V")).color(bat_color).monospace());
+                    ui.label(
+                        RichText::new(format!("🔋 {v:.2} V"))
+                            .color(bat_color)
+                            .monospace(),
+                    );
                 }
 
                 if self.stream_active {
@@ -724,7 +869,7 @@ impl RfWorkbenchApp {
             }
         });
 
-        // Global high-visibility RF Output safety banner (visible on EVERY tab when RF is ON)
+        // Global RF Output safety banner
         if self.rf_output_enabled {
             ui.add_space(4.0);
             egui::Frame::new()
@@ -760,7 +905,7 @@ impl RfWorkbenchApp {
         }
 
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.selectable_value(
                 &mut self.active_tab,
                 ActiveTab::Spectrum,
@@ -781,14 +926,41 @@ impl RfWorkbenchApp {
                 ActiveTab::ScreenAndConsole,
                 "🖥 Screen Mirror & Console",
             );
+
+            ui.separator();
+            ui.label(RichText::new("Unit:").strong());
+            for u in DisplayUnit::ALL {
+                let selected = self.display_unit == u;
+                if ui.selectable_label(selected, u.label()).clicked() && !selected {
+                    self.display_unit = u;
+                    if !self.devices.is_empty() {
+                        self.bridge.send(GuiCommand::SetLevelUnit {
+                            device_id: self.selected_device_id.clone(),
+                            unit: u,
+                        });
+                    }
+                }
+            }
+
+            if self.display_unit.is_linear() {
+                ui.checkbox(&mut self.keep_log_plot_for_linear_unit, "Log dB Y-axis")
+                    .on_hover_text(
+                        "Keep logarithmic dB Y-axis spacing on the graph while displaying all marker & measurement readouts in Vrms/Vpp/Watt",
+                    );
+            }
         });
     }
 
+    // ========================================================================
+    // Tab 1: Spectrum, Waterfall, Multi-Markers (M1..M8) & Automated Measurements
+    // ========================================================================
+
     fn render_spectrum_tab(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        // Left Panel: Acquisition & RF Front-End
         egui::SidePanel::left("spectrum_controls_panel")
             .resizable(true)
-            .default_width(275.0)
-            .min_width(245.0)
+            .default_width(265.0)
+            .min_width(235.0)
             .show_inside(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     ui.heading("Acquisition");
@@ -949,21 +1121,17 @@ impl RfWorkbenchApp {
                                 db: self.atten_db,
                             });
                         }
-                        if !self.atten_auto {
-                            if ui
-                                .add(
-                                    egui::Slider::new(&mut self.atten_db, 0..=31).suffix(" dB"),
-                                )
-                                .on_hover_text("Step attenuator (0..31 dB)")
+                        if !self.atten_auto
+                            && ui
+                                .add(egui::Slider::new(&mut self.atten_db, 0..=31).suffix(" dB"))
                                 .changed()
-                            {
-                                self.lna_enabled = false;
-                                self.bridge.send(GuiCommand::SetAttenuation {
-                                    device_id: self.selected_device_id.clone(),
-                                    auto_mode: false,
-                                    db: self.atten_db,
-                                });
-                            }
+                        {
+                            self.lna_enabled = false;
+                            self.bridge.send(GuiCommand::SetAttenuation {
+                                device_id: self.selected_device_id.clone(),
+                                auto_mode: false,
+                                db: self.atten_db,
+                            });
                         }
                     });
 
@@ -1010,9 +1178,7 @@ impl RfWorkbenchApp {
                     ui.horizontal(|ui| {
                         ui.checkbox(&mut self.show_ema, "EMA Average");
                         if self.show_ema {
-                            ui.add(
-                                egui::Slider::new(&mut self.ema_alpha, 0.05..=0.8).text("α"),
-                            );
+                            ui.add(egui::Slider::new(&mut self.ema_alpha, 0.05..=0.8).text("α"));
                         }
                     });
 
@@ -1031,7 +1197,13 @@ impl RfWorkbenchApp {
                         ui.text_edit_singleline(&mut self.csv_export_dir);
                     });
                     if ui
-                        .add_enabled(!self.live_levels.is_empty(), egui::Button::new("💾 Export Trace CSV"))
+                        .add_enabled(
+                            !self.live_levels.is_empty(),
+                            egui::Button::new(format!(
+                                "💾 Export CSV ({})",
+                                self.display_unit.label()
+                            )),
+                        )
                         .clicked()
                     {
                         self.export_live_trace_csv();
@@ -1039,9 +1211,41 @@ impl RfWorkbenchApp {
                 });
             });
 
+        // Evaluate markers M1..M8 against current traces so both the Right Panel and Central Plot share them!
+        let rbw_hz = self.effective_rbw_hz();
+        let evaluated_markers = {
+            let ts = TraceSet {
+                start_hz: self.live_start_hz,
+                stop_hz: self.live_stop_hz,
+                live: &self.live_levels,
+                max_hold: &self.max_hold_levels,
+                min_hold: &self.min_hold_levels,
+                ema: &self.ema_levels,
+                rbw_hz,
+            };
+            evaluate_markers(&self.markers, &ts)
+        };
+
+        // Right Dockable Panel: Multiple Markers (M1..M8) & Automated Measurements
+        if self.show_analysis_panel {
+            egui::SidePanel::right("markers_and_measurements_panel")
+                .resizable(true)
+                .default_width(370.0)
+                .min_width(310.0)
+                .show_inside(ui, |ui| {
+                    self.render_analysis_sidebar(ui, &evaluated_markers, rbw_hz);
+                });
+        }
+
+        // Central Panel: HUD + Spectrum Plot (with Marker & Measurement Overlays) + Waterfall
         egui::CentralPanel::default().show_inside(ui, |ui| {
-            // Top telemetry readout strip
             let n = self.live_levels.len();
+            let active_unit = if self.live_is_raw {
+                DisplayUnit::Raw
+            } else {
+                self.display_unit
+            };
+
             let mut peak_idx = 0usize;
             let mut peak_dbm = f32::NEG_INFINITY;
             let mut floor_dbm = f32::INFINITY;
@@ -1066,12 +1270,14 @@ impl RfWorkbenchApp {
                 }
             };
 
+            // HUD Readout Strip
             ui.horizontal_wrapped(|ui| {
                 if n > 0 {
                     let peak_mhz = freq_mhz_at(peak_idx);
                     ui.label(
                         RichText::new(format!(
-                            "Peak: {peak_dbm:6.2} dBm @ {peak_mhz:.6} MHz"
+                            "Peak: {} @ {peak_mhz:.6} MHz",
+                            active_unit.format_dbm(peak_dbm as f64)
                         ))
                         .color(Color32::from_rgb(255, 215, 70))
                         .monospace()
@@ -1079,14 +1285,17 @@ impl RfWorkbenchApp {
                     );
                     ui.separator();
                     ui.label(
-                        RichText::new(format!("Min: {floor_dbm:6.2} dBm"))
-                            .color(Color32::from_rgb(135, 195, 240))
-                            .monospace(),
+                        RichText::new(format!(
+                            "Min: {}",
+                            active_unit.format_dbm(floor_dbm as f64)
+                        ))
+                        .color(Color32::from_rgb(135, 195, 240))
+                        .monospace(),
                     );
                     ui.separator();
                     ui.label(
                         RichText::new(format!(
-                            "Span: {:.4} .. {:.4} MHz ({n} pts)  |  Frame #{}",
+                            "Span: {:.3}..{:.3} MHz ({n} pts) | #{}",
                             (self.live_start_hz as f64) / 1e6,
                             (self.live_stop_hz as f64) / 1e6,
                             self.live_seq
@@ -1101,83 +1310,194 @@ impl RfWorkbenchApp {
                         .italics(),
                     );
                 }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.toggle_value(&mut self.show_analysis_panel, "📌 Markers & Measure");
+                });
             });
 
+            // Compact live marker summary pills right above the plot when markers are active
+            if !evaluated_markers.is_empty() && n > 0 {
+                ui.horizontal_wrapped(|ui| {
+                    for em in &evaluated_markers {
+                        let col = MARKER_COLORS[(em.id - 1) % MAX_MARKERS];
+                        let txt = if let Some((ref_id, df, dl)) = em.delta {
+                            format!(
+                                "M{}ΔM{}: {:+.3} MHz ({:+.2} dBc)",
+                                em.id,
+                                ref_id,
+                                (df as f64) / 1e6,
+                                dl
+                            )
+                        } else if let Some(nd) = em.noise_dbm_per_hz {
+                            format!(
+                                "M{}: {:.4}M | {nd:.1} dBm/Hz",
+                                em.id,
+                                (em.frequency_hz as f64) / 1e6
+                            )
+                        } else {
+                            format!(
+                                "M{}: {:.4}M | {}",
+                                em.id,
+                                (em.frequency_hz as f64) / 1e6,
+                                active_unit.format_dbm(em.level_dbm)
+                            )
+                        };
+                        ui.label(RichText::new(txt).color(col).monospace().small());
+                        ui.separator();
+                    }
+                });
+            }
+
             ui.add_space(2.0);
+
+            // Determine Y-axis unit mapping for the spectrum plot
+            let plot_unit = if active_unit.is_linear() && self.keep_log_plot_for_linear_unit {
+                DisplayUnit::Dbm
+            } else {
+                active_unit
+            };
+            let ref_peak = if n > 0 && peak_dbm.is_finite() {
+                peak_dbm as f64
+            } else {
+                -30.0
+            };
+            let (y_mult, y_axis_label) = plot_unit.plot_axis_scaling(ref_peak);
+            let map_y = |dbm: f64| -> f64 { plot_unit.convert_from_dbm(dbm) * y_mult };
 
             let avail = ui.available_size();
             let plot_height = (avail.y * 0.56).max(180.0);
 
-            // 1. Spectrum Line Plot
-            Plot::new("rfwb_spectrum_plot")
+            let mut plot = Plot::new("rfwb_spectrum_plot")
                 .height(plot_height)
                 .legend(Legend::default())
                 .x_axis_label("Frequency (MHz)")
-                .y_axis_label("Level (dBm)")
-                .include_y(-125.0)
-                .include_y(-10.0)
-                .show(ui, |plot_ui| {
-                    if n > 0 {
-                        if self.show_min_hold && self.min_hold_levels.len() == n {
-                            let pts: PlotPoints = (0..n)
-                                .map(|i| [freq_mhz_at(i), self.min_hold_levels[i] as f64])
-                                .collect();
-                            plot_ui.line(
-                                Line::new(pts)
-                                    .name("Min Hold")
-                                    .color(Color32::from_rgb(70, 150, 200))
-                                    .width(1.1),
-                            );
-                        }
+                .y_axis_label(y_axis_label);
 
-                        if self.show_max_hold && self.max_hold_levels.len() == n {
-                            let pts: PlotPoints = (0..n)
-                                .map(|i| [freq_mhz_at(i), self.max_hold_levels[i] as f64])
-                                .collect();
-                            plot_ui.line(
-                                Line::new(pts)
-                                    .name("Max Hold")
-                                    .color(Color32::from_rgb(245, 165, 45))
-                                    .width(1.3),
-                            );
-                        }
+            if !plot_unit.is_linear() {
+                plot = plot.include_y(map_y(-125.0)).include_y(map_y(-10.0));
+            } else {
+                plot = plot.include_y(0.0);
+            }
 
-                        let live_pts: PlotPoints = (0..n)
-                            .map(|i| [freq_mhz_at(i), self.live_levels[i] as f64])
+            let mut clicked_freq_mhz: Option<f64> = None;
+
+            plot.show(ui, |plot_ui| {
+                // Interactive marker placement: Double-click anywhere on plot (or single click when armed)
+                let resp = plot_ui.response();
+                let place_trigger = resp.double_clicked()
+                    || (self.click_plot_moves_marker && resp.clicked());
+                if place_trigger {
+                    if let Some(coord) = plot_ui.pointer_coordinate() {
+                        clicked_freq_mhz = Some(coord.x);
+                    }
+                }
+
+                if n > 0 {
+                    if self.show_min_hold && self.min_hold_levels.len() == n {
+                        let pts: PlotPoints = (0..n)
+                            .map(|i| [freq_mhz_at(i), map_y(self.min_hold_levels[i] as f64)])
                             .collect();
                         plot_ui.line(
-                            Line::new(live_pts)
-                                .name("Live")
-                                .color(Color32::from_rgb(80, 240, 120))
-                                .width(1.7),
+                            Line::new(pts)
+                                .name("Min Hold")
+                                .color(Color32::from_rgb(70, 150, 200))
+                                .width(1.1),
                         );
+                    }
 
-                        if self.show_ema && self.ema_levels.len() == n {
-                            let pts: PlotPoints = (0..n)
-                                .map(|i| [freq_mhz_at(i), self.ema_levels[i] as f64])
-                                .collect();
-                            plot_ui.line(
-                                Line::new(pts)
-                                    .name("EMA Avg")
-                                    .color(Color32::from_rgb(215, 115, 255))
-                                    .width(1.5),
+                    if self.show_max_hold && self.max_hold_levels.len() == n {
+                        let pts: PlotPoints = (0..n)
+                            .map(|i| [freq_mhz_at(i), map_y(self.max_hold_levels[i] as f64)])
+                            .collect();
+                        plot_ui.line(
+                            Line::new(pts)
+                                .name("Max Hold")
+                                .color(Color32::from_rgb(245, 165, 45))
+                                .width(1.3),
+                        );
+                    }
+
+                    let live_pts: PlotPoints = (0..n)
+                        .map(|i| [freq_mhz_at(i), map_y(self.live_levels[i] as f64)])
+                        .collect();
+                    plot_ui.line(
+                        Line::new(live_pts)
+                            .name("Live")
+                            .color(Color32::from_rgb(80, 240, 120))
+                            .width(1.7),
+                    );
+
+                    if self.show_ema && self.ema_levels.len() == n {
+                        let pts: PlotPoints = (0..n)
+                            .map(|i| [freq_mhz_at(i), map_y(self.ema_levels[i] as f64)])
+                            .collect();
+                        plot_ui.line(
+                            Line::new(pts)
+                                .name("EMA Avg")
+                                .color(Color32::from_rgb(215, 115, 255))
+                                .width(1.5),
+                        );
+                    }
+
+                    // Render M1..M8 Marker Pins, Hairlines & Callouts
+                    for em in &evaluated_markers {
+                        let col = MARKER_COLORS[(em.id - 1) % MAX_MARKERS];
+                        let x_mhz = (em.frequency_hz as f64) / 1e6;
+                        let y_val = map_y(em.level_dbm);
+
+                        if self.show_marker_vlines {
+                            plot_ui.vline(
+                                VLine::new(x_mhz)
+                                    .color(col.gamma_multiply(0.45))
+                                    .style(LineStyle::dashed_loose()),
                             );
                         }
 
-                        // Peak Marker
                         plot_ui.points(
-                            Points::new(vec![[freq_mhz_at(peak_idx), peak_dbm as f64]])
-                                .name("Peak")
+                            Points::new(vec![[x_mhz, y_val]])
+                                .name(format!("M{}", em.id))
                                 .shape(MarkerShape::Diamond)
-                                .radius(5.5)
-                                .color(Color32::from_rgb(255, 220, 50)),
+                                .radius(6.0)
+                                .color(col),
+                        );
+
+                        let tag = if let Some((ref_id, _df, dl)) = em.delta {
+                            format!("M{} (ΔM{} {:+.1}dB)", em.id, ref_id, dl)
+                        } else {
+                            format!("M{}", em.id)
+                        };
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(x_mhz, y_val), RichText::new(tag).strong())
+                                .color(col)
+                                .anchor(Align2::CENTER_BOTTOM),
                         );
                     }
-                });
+
+                    // Render Automated Measurement Overlays
+                    self.render_measurement_plot_overlays(plot_ui, &map_y, rbw_hz);
+                }
+            });
+
+            if let Some(mhz) = clicked_freq_mhz {
+                if mhz > 0.0 {
+                    let hz = (mhz * 1e6).round() as u64;
+                    let idx = self.active_marker_idx.min(MAX_MARKERS - 1);
+                    self.markers[idx].enabled = true;
+                    self.markers[idx].mode = MarkerMode::Normal;
+                    self.markers[idx].target_freq_hz = hz;
+                    self.marker_freq_inputs[idx] = format_freq_compact(hz);
+                    self.set_notice(format!(
+                        "Placed M{} at {}",
+                        idx + 1,
+                        format_freq_hz(hz)
+                    ));
+                }
+            }
 
             ui.add_space(4.0);
 
-            // 2. Waterfall Spectrogram Controls + Canvas
+            // Waterfall Spectrogram Controls + Canvas
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Waterfall Range:").strong());
                 let mut changed = false;
@@ -1220,6 +1540,863 @@ impl RfWorkbenchApp {
         });
     }
 
+    fn render_analysis_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        evaluated_markers: &[EvaluatedMarker],
+        rbw_hz: f64,
+    ) {
+        let active_unit = if self.live_is_raw {
+            DisplayUnit::Raw
+        } else {
+            self.display_unit
+        };
+
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            // ================================================================
+            // 1. Multiple Markers (M1 .. M8)
+            // ================================================================
+            ui.heading("Markers (M1 – M8)");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .small_button("🔍 Top 4 Peaks")
+                    .on_hover_text("Place M1..M4 on the 4 strongest distinct peaks")
+                    .clicked()
+                {
+                    self.auto_place_markers_on_peaks(4);
+                }
+                if ui
+                    .small_button("🔍 Top 8 Peaks")
+                    .on_hover_text("Place M1..M8 on the 8 strongest distinct peaks")
+                    .clicked()
+                {
+                    self.auto_place_markers_on_peaks(8);
+                }
+                if ui.small_button("All Off").clicked() {
+                    for m in &mut self.markers {
+                        m.enabled = false;
+                    }
+                }
+                if ui
+                    .small_button("📤 Push to LCD")
+                    .on_hover_text("Sync enabled markers M1..M8 to the physical TinySA screen")
+                    .clicked()
+                {
+                    self.bridge.send(GuiCommand::SyncMarkersToDevice {
+                        device_id: self.selected_device_id.clone(),
+                        markers: self.markers.to_vec(),
+                    });
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.click_plot_moves_marker, "Click Plot Places Active M#")
+                    .on_hover_text("Tip: Double-clicking on the plot always moves the selected active marker M#");
+                ui.checkbox(&mut self.show_marker_vlines, "Guide Lines");
+            });
+
+            ui.add_space(4.0);
+            egui::Grid::new("markers_config_grid")
+                .striped(true)
+                .num_columns(6)
+                .spacing([4.0, 4.0])
+                .show(ui, |ui| {
+                    ui.strong("Act");
+                    ui.strong("On");
+                    ui.strong("Mode");
+                    ui.strong("Trace");
+                    ui.strong("Freq / Target");
+                    ui.strong("Δ / Hz");
+                    ui.end_row();
+
+                    for i in 0..MAX_MARKERS {
+                        let col = MARKER_COLORS[i];
+                        ui.radio_value(&mut self.active_marker_idx, i, "");
+                        ui.checkbox(
+                            &mut self.markers[i].enabled,
+                            RichText::new(format!("M{}", i + 1)).color(col).strong(),
+                        );
+
+                        egui::ComboBox::from_id_salt(format!("m_mode_{i}"))
+                            .selected_text(match self.markers[i].mode {
+                                MarkerMode::Normal => "Freq",
+                                MarkerMode::PeakTrack => "Peak",
+                                MarkerMode::MinTrack => "Min",
+                            })
+                            .width(52.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.markers[i].mode,
+                                    MarkerMode::Normal,
+                                    "Freq (Fixed)",
+                                );
+                                ui.selectable_value(
+                                    &mut self.markers[i].mode,
+                                    MarkerMode::PeakTrack,
+                                    "Peak Track",
+                                );
+                                ui.selectable_value(
+                                    &mut self.markers[i].mode,
+                                    MarkerMode::MinTrack,
+                                    "Min Track",
+                                );
+                            });
+
+                        egui::ComboBox::from_id_salt(format!("m_trc_{i}"))
+                            .selected_text(match self.markers[i].trace {
+                                MarkerTraceSource::Live => "Live",
+                                MarkerTraceSource::MaxHold => "MaxH",
+                                MarkerTraceSource::MinHold => "MinH",
+                                MarkerTraceSource::Ema => "EMA",
+                            })
+                            .width(52.0)
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(
+                                    &mut self.markers[i].trace,
+                                    MarkerTraceSource::Live,
+                                    "Live",
+                                );
+                                ui.selectable_value(
+                                    &mut self.markers[i].trace,
+                                    MarkerTraceSource::MaxHold,
+                                    "Max Hold",
+                                );
+                                ui.selectable_value(
+                                    &mut self.markers[i].trace,
+                                    MarkerTraceSource::MinHold,
+                                    "Min Hold",
+                                );
+                                ui.selectable_value(
+                                    &mut self.markers[i].trace,
+                                    MarkerTraceSource::Ema,
+                                    "EMA Avg",
+                                );
+                            });
+
+                        if self.markers[i].mode == MarkerMode::Normal {
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.marker_freq_inputs[i])
+                                    .desired_width(68.0),
+                            );
+                            if resp.changed() {
+                                if let Ok(hz) = parse_freq_hz(&self.marker_freq_inputs[i]) {
+                                    self.markers[i].target_freq_hz = hz;
+                                    self.markers[i].enabled = true;
+                                }
+                            }
+                        } else {
+                            let tracked = evaluated_markers
+                                .iter()
+                                .find(|em| em.id == i + 1)
+                                .map(|em| format_freq_compact(em.frequency_hz))
+                                .unwrap_or_else(|| "—".into());
+                            ui.monospace(tracked);
+                        }
+
+                        ui.horizontal(|ui| {
+                            let delta_lbl = match self.markers[i].delta_ref_id {
+                                None => "Δ-".to_string(),
+                                Some(r) => format!("ΔM{r}"),
+                            };
+                            egui::ComboBox::from_id_salt(format!("m_dlt_{i}"))
+                                .selected_text(delta_lbl)
+                                .width(48.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.markers[i].delta_ref_id,
+                                        None,
+                                        "Off",
+                                    );
+                                    for r in 1..=MAX_MARKERS {
+                                        if r != i + 1 {
+                                            ui.selectable_value(
+                                                &mut self.markers[i].delta_ref_id,
+                                                Some(r),
+                                                format!("Δ M{r}"),
+                                            );
+                                        }
+                                    }
+                                });
+                            ui.checkbox(&mut self.markers[i].noise_marker, "/Hz")
+                                .on_hover_text("1 Hz normalized noise density (dBm/Hz)");
+                        });
+                        ui.end_row();
+                    }
+                });
+
+            // Marker Live Readout Table in the selected DisplayUnit
+            if !evaluated_markers.is_empty() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new(format!("Marker Readouts ({}):", active_unit.label())).strong(),
+                );
+                egui::Grid::new("markers_readout_table")
+                    .striped(true)
+                    .num_columns(4)
+                    .spacing([8.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.strong("M#");
+                        ui.strong("Frequency");
+                        ui.strong(format!("Level ({})", active_unit.label()));
+                        ui.strong("Delta / Noise");
+                        ui.end_row();
+
+                        for em in evaluated_markers {
+                            let col = MARKER_COLORS[(em.id - 1) % MAX_MARKERS];
+                            ui.label(RichText::new(format!("M{}", em.id)).color(col).strong());
+                            ui.monospace(format!("{:.6} MHz", (em.frequency_hz as f64) / 1e6));
+                            ui.monospace(active_unit.format_dbm(em.level_dbm));
+
+                            let extra = match (em.delta, em.noise_dbm_per_hz) {
+                                (Some((r, df, dl)), _) => {
+                                    format!(
+                                        "ΔM{r}: {:+.3}M, {:+.2} dBc",
+                                        (df as f64) / 1e6,
+                                        dl
+                                    )
+                                }
+                                (None, Some(nd)) => format!("{nd:.2} dBm/Hz"),
+                                (None, None) => "—".into(),
+                            };
+                            ui.monospace(extra);
+                            ui.end_row();
+                        }
+                    });
+            }
+
+            ui.separator();
+
+            // ================================================================
+            // 2. Automated RF Measurements Suite
+            // ================================================================
+            ui.heading("Automated Measurements");
+            ui.horizontal(|ui| {
+                ui.label("Mode:");
+                egui::ComboBox::from_id_salt("auto_measure_combo")
+                    .selected_text(self.measure_mode.label())
+                    .width(215.0)
+                    .show_ui(ui, |ui| {
+                        for m in AutoMeasureMode::ALL {
+                            ui.selectable_value(&mut self.measure_mode, m, m.label());
+                        }
+                    });
+            });
+
+            if self.measure_mode != AutoMeasureMode::Off {
+                ui.add_space(4.0);
+                self.render_automated_measurement_card(ui, active_unit, rbw_hz);
+            }
+        });
+    }
+
+    fn auto_place_markers_on_peaks(&mut self, count: usize) {
+        if self.live_levels.is_empty() {
+            self.set_error("Run a scan or start streaming first before searching peaks");
+            return;
+        }
+        let sep = (self.live_levels.len() / 50).max(3);
+        let peaks = find_top_peaks(
+            self.live_start_hz,
+            self.live_stop_hz,
+            &self.live_levels,
+            count.min(MAX_MARKERS),
+            sep,
+            4.0,
+        );
+        for i in 0..MAX_MARKERS {
+            if let Some(p) = peaks.get(i) {
+                self.markers[i].enabled = true;
+                self.markers[i].mode = MarkerMode::Normal;
+                self.markers[i].target_freq_hz = p.frequency_hz;
+                self.marker_freq_inputs[i] = format_freq_compact(p.frequency_hz);
+                // Automatically set M2..Mn as delta relative to M1 for instant spur/harmonic dBc checks!
+                self.markers[i].delta_ref_id = if i == 0 { None } else { Some(1) };
+            } else {
+                self.markers[i].enabled = false;
+            }
+        }
+        self.set_notice(format!(
+            "Placed {} marker(s) on top spectral peaks (M2+ referenced to M1 in dBc)",
+            peaks.len()
+        ));
+    }
+
+    fn render_automated_measurement_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        unit: DisplayUnit,
+        rbw_hz: f64,
+    ) {
+        match self.measure_mode {
+            AutoMeasureMode::Off => {}
+
+            AutoMeasureMode::HarmonicsThd => {
+                ui.horizontal(|ui| {
+                    ui.label("Fund. hint:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_harm_f0_input)
+                            .desired_width(80.0)
+                            .hint_text("auto peak"),
+                    );
+                    ui.label("Max H#:");
+                    ui.add(egui::DragValue::new(&mut self.meas_harm_max_order).range(2..=10));
+                });
+
+                let hint = parse_freq_hz(&self.meas_harm_f0_input).ok();
+                if let Some(rep) = measure_harmonics_thd(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    hint,
+                    self.meas_harm_max_order,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "THD: {:.3}%   |   Worst Harm: {}",
+                                rep.thd_percent,
+                                rep.worst_harmonic_dbc
+                                    .map(|d| format!("{d:+.2} dBc"))
+                                    .unwrap_or_else(|| "out of span".into())
+                            ))
+                            .color(Color32::from_rgb(255, 210, 80))
+                            .strong(),
+                        );
+                        egui::Grid::new("harm_table")
+                            .striped(true)
+                            .num_columns(4)
+                            .spacing([8.0, 3.0])
+                            .show(ui, |ui| {
+                                ui.strong("Ord");
+                                ui.strong("Frequency");
+                                ui.strong(unit.label());
+                                ui.strong("Rel");
+                                ui.end_row();
+                                for h in &rep.harmonics {
+                                    ui.monospace(format!("H{}", h.order));
+                                    ui.monospace(format_freq_hz(h.frequency_hz));
+                                    ui.monospace(unit.format_dbm(h.level_dbm));
+                                    ui.monospace(if h.order == 1 {
+                                        "0.00 dB (Ref)".into()
+                                    } else {
+                                        format!("{:+.2} dBc", h.dbc)
+                                    });
+                                    ui.end_row();
+                                }
+                            });
+                    });
+                } else {
+                    ui.label("Acquire a sweep spanning fundamental and harmonics (2×f0, 3×f0...).");
+                }
+            }
+
+            AutoMeasureMode::ChannelPower => {
+                ui.horizontal(|ui| {
+                    ui.label("Center:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_ch_center_input)
+                            .desired_width(75.0)
+                            .hint_text("auto mid"),
+                    );
+                    ui.label("Ch Width:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_ch_width_input)
+                            .desired_width(75.0)
+                            .hint_text("span / 3"),
+                    );
+                });
+
+                let c_hint = parse_freq_hz(&self.meas_ch_center_input).ok();
+                let w_hint = parse_freq_hz(&self.meas_ch_width_input).ok();
+                if let Some(rep) = measure_channel_power(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hint,
+                    w_hint,
+                    rbw_hz,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.monospace(format!(
+                            "Center : {}\nWidth  : {}\nMain   : {} ({:.1}%)\nLow Adj: {} (ACPR {:+.2} dBc)\nUp  Adj: {} (ACPR {:+.2} dBc)",
+                            format_freq_hz(rep.center_hz),
+                            format_freq_hz(rep.channel_width_hz),
+                            unit.format_dbm(rep.main_power_dbm),
+                            rep.main_share_percent,
+                            unit.format_dbm(rep.lower_adj_dbm),
+                            rep.lower_acpr_dbc,
+                            unit.format_dbm(rep.upper_adj_dbm),
+                            rep.upper_acpr_dbc,
+                        ));
+                    });
+                }
+            }
+
+            AutoMeasureMode::OccupiedBw => {
+                ui.horizontal(|ui| {
+                    ui.label("Power %:");
+                    ui.add(
+                        egui::Slider::new(&mut self.meas_obw_percent, 80.0..=99.9).suffix(" %"),
+                    );
+                    if ui.small_button("99%").clicked() {
+                        self.meas_obw_percent = 99.0;
+                    }
+                });
+
+                if let Some(rep) = measure_occupied_bw(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    self.meas_obw_percent,
+                    rbw_hz,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("OBW: {}", format_freq_hz(rep.obw_hz)))
+                                .color(Color32::from_rgb(100, 235, 255))
+                                .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Center     : {}\nLower Edge : {}\nUpper Edge : {}\nTotal Power: {}",
+                            format_freq_hz(rep.center_hz),
+                            format_freq_hz(rep.low_hz),
+                            format_freq_hz(rep.high_hz),
+                            unit.format_dbm(rep.total_power_dbm),
+                        ));
+                    });
+                }
+            }
+
+            AutoMeasureMode::NdbBandwidth => {
+                ui.horizontal(|ui| {
+                    ui.label("Drop:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.meas_bw_drop_db)
+                            .range(1.0..=80.0)
+                            .speed(0.5)
+                            .suffix(" dB"),
+                    );
+                    for &d in &[3.0, 6.0, 20.0, 26.0] {
+                        if ui.small_button(format!("-{d:.0}dB")).clicked() {
+                            self.meas_bw_drop_db = d;
+                        }
+                    }
+                });
+
+                if let Some(rep) = measure_ndb_bandwidth(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    self.meas_bw_drop_db,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "-{:.1} dB Width: {}   (Q = {:.1})",
+                                rep.drop_db,
+                                format_freq_hz(rep.bandwidth_hz),
+                                rep.q_factor
+                            ))
+                            .color(Color32::from_rgb(130, 245, 160))
+                            .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Peak   : {} @ {}\nCenter : {}\nEdges  : {} .. {}",
+                            unit.format_dbm(rep.peak_dbm),
+                            format_freq_hz(rep.peak_freq_hz),
+                            format_freq_hz(rep.center_hz),
+                            format_freq_hz(rep.low_hz),
+                            format_freq_hz(rep.high_hz),
+                        ));
+                    });
+                }
+            }
+
+            AutoMeasureMode::Snr => {
+                if let Some(rep) = measure_snr(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    rbw_hz,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("SNR: {:.2} dB", rep.snr_db))
+                                .color(Color32::from_rgb(95, 240, 145))
+                                .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Carrier Peak : {} @ {}\nNoise Floor  : {}\nNoise Density: {}",
+                            unit.format_dbm(rep.peak_dbm),
+                            format_freq_hz(rep.peak_freq_hz),
+                            unit.format_dbm(rep.noise_floor_dbm),
+                            rep.noise_density_dbm_hz
+                                .map(|n| format!("{n:.2} dBm/Hz"))
+                                .unwrap_or_else(|| "n/a".into()),
+                        ));
+                    });
+                }
+            }
+
+            AutoMeasureMode::Oip3 => {
+                ui.horizontal(|ui| {
+                    ui.label("F1:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_oip3_f1_input)
+                            .desired_width(72.0)
+                            .hint_text("auto"),
+                    );
+                    ui.label("F2:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_oip3_f2_input)
+                            .desired_width(72.0)
+                            .hint_text("auto"),
+                    );
+                });
+
+                let f1 = parse_freq_hz(&self.meas_oip3_f1_input).ok();
+                let f2 = parse_freq_hz(&self.meas_oip3_f2_input).ok();
+                if let Some(rep) = measure_oip3(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    f1,
+                    f2,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "OIP3: {:+.2} dBm (L) / {:+.2} dBm (H)",
+                                rep.oip3_low_dbm, rep.oip3_high_dbm
+                            ))
+                            .color(Color32::from_rgb(255, 195, 85))
+                            .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Tone 1 : {} @ {}\nTone 2 : {} @ {}\nIM3 Low: {} ({:+.2} dBc)\nIM3 Hi : {} ({:+.2} dBc)",
+                            unit.format_dbm(rep.p1_dbm),
+                            format_freq_hz(rep.f1_hz),
+                            unit.format_dbm(rep.p2_dbm),
+                            format_freq_hz(rep.f2_hz),
+                            unit.format_dbm(rep.im3_low_dbm),
+                            rep.im3_low_dbc,
+                            unit.format_dbm(rep.im3_high_dbm),
+                            rep.im3_high_dbc,
+                        ));
+                    });
+                } else {
+                    ui.label("Needs two carrier tones F1, F2 with 2·F1−F2 and 2·F2−F1 inside span.");
+                }
+            }
+
+            AutoMeasureMode::AmDepth => {
+                ui.horizontal(|ui| {
+                    ui.label("Carrier:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_am_carrier_input)
+                            .desired_width(72.0)
+                            .hint_text("auto peak"),
+                    );
+                    ui.label("Tone:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_am_tone_input)
+                            .desired_width(60.0),
+                    );
+                });
+
+                let c_hz = parse_freq_hz(&self.meas_am_carrier_input).ok();
+                let m_hz = parse_freq_hz(&self.meas_am_tone_input).unwrap_or(1000);
+                if let Some(rep) = measure_am_depth(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hz,
+                    m_hz,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(format!("AM Modulation Depth: {:.1}%", rep.depth_percent))
+                                .color(Color32::from_rgb(255, 200, 95))
+                                .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Carrier  : {} @ {}\nLSB / USB: {} / {}\nAvg SB   : {:+.2} dBc",
+                            unit.format_dbm(rep.carrier_dbm),
+                            format_freq_hz(rep.carrier_hz),
+                            unit.format_dbm(rep.lsb_dbm),
+                            unit.format_dbm(rep.usb_dbm),
+                            rep.avg_sideband_dbc,
+                        ));
+                    });
+                } else {
+                    ui.label("Ensure span is narrow enough to resolve carrier ± modulation tone.");
+                }
+            }
+
+            AutoMeasureMode::PhaseNoise => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Carrier:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_pn_carrier_input)
+                            .desired_width(70.0)
+                            .hint_text("auto peak"),
+                    );
+                    ui.label("Offset:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.meas_pn_offset_input)
+                            .desired_width(58.0),
+                    );
+                    for lbl in ["1k", "10k", "100k", "1M"] {
+                        if ui.small_button(lbl).clicked() {
+                            self.meas_pn_offset_input = lbl.into();
+                        }
+                    }
+                });
+
+                let c_hz = parse_freq_hz(&self.meas_pn_carrier_input).ok();
+                let off_hz = parse_freq_hz(&self.meas_pn_offset_input).unwrap_or(10_000) as i64;
+                if let Some(rep) = measure_phase_noise(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hz,
+                    off_hz,
+                    rbw_hz,
+                ) {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.label(
+                            RichText::new(
+                                rep.dbc_per_hz
+                                    .map(|pn| format!("Phase Noise: {pn:.2} dBc/Hz"))
+                                    .unwrap_or_else(|| format!("Offset Level: {:+.2} dBc", rep.dbc)),
+                            )
+                            .color(Color32::from_rgb(165, 215, 255))
+                            .strong(),
+                        );
+                        ui.monospace(format!(
+                            "Carrier : {} @ {}\n@ +{} : {} ({:+.2} dBc)\nEst RBW : {:.2} kHz",
+                            unit.format_dbm(rep.carrier_dbm),
+                            format_freq_hz(rep.carrier_hz),
+                            format_freq_hz(off_hz.unsigned_abs()),
+                            unit.format_dbm(rep.offset_level_dbm),
+                            rep.dbc,
+                            rbw_hz / 1000.0,
+                        ));
+                    });
+                } else {
+                    ui.label("Carrier + offset falls outside active sweep span.");
+                }
+            }
+        }
+    }
+
+    fn render_measurement_plot_overlays(
+        &self,
+        plot_ui: &mut egui_plot::PlotUi,
+        map_y: &dyn Fn(f64) -> f64,
+        rbw_hz: f64,
+    ) {
+        let accent = Color32::from_rgb(255, 110, 120);
+        let cyan = Color32::from_rgb(80, 220, 250);
+
+        match self.measure_mode {
+            AutoMeasureMode::Off => {}
+
+            AutoMeasureMode::HarmonicsThd => {
+                let hint = parse_freq_hz(&self.meas_harm_f0_input).ok();
+                if let Some(rep) = measure_harmonics_thd(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    hint,
+                    self.meas_harm_max_order,
+                ) {
+                    let pts: Vec<[f64; 2]> = rep
+                        .harmonics
+                        .iter()
+                        .map(|h| [(h.frequency_hz as f64) / 1e6, map_y(h.level_dbm)])
+                        .collect();
+                    plot_ui.points(
+                        Points::new(pts)
+                            .name("Harmonics")
+                            .shape(MarkerShape::Circle)
+                            .radius(5.5)
+                            .color(accent),
+                    );
+                    for h in &rep.harmonics {
+                        let x = (h.frequency_hz as f64) / 1e6;
+                        let y = map_y(h.level_dbm);
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(x, y), format!("H{}", h.order))
+                                .color(accent)
+                                .anchor(Align2::CENTER_TOP),
+                        );
+                    }
+                }
+            }
+
+            AutoMeasureMode::ChannelPower => {
+                let c_hint = parse_freq_hz(&self.meas_ch_center_input).ok();
+                let w_hint = parse_freq_hz(&self.meas_ch_width_input).ok();
+                if let Some(rep) = measure_channel_power(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hint,
+                    w_hint,
+                    rbw_hz,
+                ) {
+                    let half = (rep.channel_width_hz as f64) * 0.5 / 1e6;
+                    let c = (rep.center_hz as f64) / 1e6;
+                    let w = (rep.channel_width_hz as f64) / 1e6;
+                    for x in [c - half, c + half] {
+                        plot_ui.vline(VLine::new(x).color(cyan).width(1.4));
+                    }
+                    for x in [c - half - w, c + half + w] {
+                        plot_ui.vline(
+                            VLine::new(x)
+                                .color(accent.gamma_multiply(0.7))
+                                .style(LineStyle::dashed_dense()),
+                        );
+                    }
+                }
+            }
+
+            AutoMeasureMode::OccupiedBw => {
+                if let Some(rep) = measure_occupied_bw(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    self.meas_obw_percent,
+                    rbw_hz,
+                ) {
+                    plot_ui.vline(VLine::new((rep.low_hz as f64) / 1e6).color(cyan).width(1.5));
+                    plot_ui.vline(
+                        VLine::new((rep.high_hz as f64) / 1e6)
+                            .color(cyan)
+                            .width(1.5),
+                    );
+                }
+            }
+
+            AutoMeasureMode::NdbBandwidth => {
+                if let Some(rep) = measure_ndb_bandwidth(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    self.meas_bw_drop_db,
+                ) {
+                    plot_ui.vline(VLine::new((rep.low_hz as f64) / 1e6).color(cyan).width(1.5));
+                    plot_ui.vline(
+                        VLine::new((rep.high_hz as f64) / 1e6)
+                            .color(cyan)
+                            .width(1.5),
+                    );
+                    plot_ui.hline(
+                        HLine::new(map_y(rep.peak_dbm - rep.drop_db))
+                            .color(cyan.gamma_multiply(0.65))
+                            .style(LineStyle::dashed_dense()),
+                    );
+                }
+            }
+
+            AutoMeasureMode::Snr => {
+                if let Some(rep) = measure_snr(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    rbw_hz,
+                ) {
+                    plot_ui.hline(
+                        HLine::new(map_y(rep.noise_floor_dbm))
+                            .name("Noise Floor")
+                            .color(accent.gamma_multiply(0.75))
+                            .style(LineStyle::dashed_dense()),
+                    );
+                }
+            }
+
+            AutoMeasureMode::Oip3 => {
+                let f1 = parse_freq_hz(&self.meas_oip3_f1_input).ok();
+                let f2 = parse_freq_hz(&self.meas_oip3_f2_input).ok();
+                if let Some(rep) = measure_oip3(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    f1,
+                    f2,
+                ) {
+                    for (lbl, f, l, col) in [
+                        ("F1", rep.f1_hz, rep.p1_dbm, cyan),
+                        ("F2", rep.f2_hz, rep.p2_dbm, cyan),
+                        ("IM3L", rep.im3_low_hz, rep.im3_low_dbm, accent),
+                        ("IM3H", rep.im3_high_hz, rep.im3_high_dbm, accent),
+                    ] {
+                        let x = (f as f64) / 1e6;
+                        let y = map_y(l);
+                        plot_ui.points(Points::new(vec![[x, y]]).radius(5.5).color(col));
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(x, y), lbl)
+                                .color(col)
+                                .anchor(Align2::CENTER_BOTTOM),
+                        );
+                    }
+                }
+            }
+
+            AutoMeasureMode::AmDepth => {
+                let c_hz = parse_freq_hz(&self.meas_am_carrier_input).ok();
+                let m_hz = parse_freq_hz(&self.meas_am_tone_input).unwrap_or(1000);
+                if let Some(rep) = measure_am_depth(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hz,
+                    m_hz,
+                ) {
+                    for (lbl, f, l) in [
+                        ("C", rep.carrier_hz, rep.carrier_dbm),
+                        ("LSB", rep.carrier_hz - rep.mod_freq_hz, rep.lsb_dbm),
+                        ("USB", rep.carrier_hz + rep.mod_freq_hz, rep.usb_dbm),
+                    ] {
+                        let x = (f as f64) / 1e6;
+                        let y = map_y(l);
+                        plot_ui.points(Points::new(vec![[x, y]]).radius(5.5).color(cyan));
+                        plot_ui.text(
+                            Text::new(PlotPoint::new(x, y), lbl)
+                                .color(cyan)
+                                .anchor(Align2::CENTER_BOTTOM),
+                        );
+                    }
+                }
+            }
+
+            AutoMeasureMode::PhaseNoise => {
+                let c_hz = parse_freq_hz(&self.meas_pn_carrier_input).ok();
+                let off_hz = parse_freq_hz(&self.meas_pn_offset_input).unwrap_or(10_000) as i64;
+                if let Some(rep) = measure_phase_noise(
+                    self.live_start_hz,
+                    self.live_stop_hz,
+                    &self.live_levels,
+                    c_hz,
+                    off_hz,
+                    rbw_hz,
+                ) {
+                    let xc = (rep.carrier_hz as f64) / 1e6;
+                    let xo = (rep.measure_freq_hz as f64) / 1e6;
+                    plot_ui.points(
+                        Points::new(vec![
+                            [xc, map_y(rep.carrier_dbm)],
+                            [xo, map_y(rep.offset_level_dbm)],
+                        ])
+                        .radius(5.5)
+                        .color(cyan),
+                    );
+                }
+            }
+        }
+    }
+
     fn apply_current_sweep_inputs(&mut self) {
         match (
             parse_freq_hz(&self.start_freq_input),
@@ -1258,10 +2435,15 @@ impl RfWorkbenchApp {
             self.set_error(format!("Failed creating directory '{}': {e}", dir.display()));
             return;
         }
-        let path = dir.join(format!("sweep_{}.csv", self.live_seq.max(1)));
+        let u = if self.live_is_raw {
+            DisplayUnit::Raw
+        } else {
+            self.display_unit
+        };
+        let path = dir.join(format!("sweep_{}_{}.csv", self.live_seq.max(1), u.tinysa_trace_word()));
         match fs::File::create(&path) {
             Ok(mut f) => {
-                let _ = writeln!(f, "frequency_hz,level_dbm");
+                let _ = writeln!(f, "frequency_hz,level_{}", u.label());
                 for (i, &lvl) in self.live_levels.iter().enumerate() {
                     let hz = if n <= 1 {
                         self.live_start_hz
@@ -1270,13 +2452,26 @@ impl RfWorkbenchApp {
                             + (((self.live_stop_hz - self.live_start_hz) as u128 * (i as u128))
                                 / ((n - 1) as u128)) as u64
                     };
-                    let _ = writeln!(f, "{hz},{lvl:.3}");
+                    let val = u.convert_from_dbm(lvl as f64);
+                    if u.is_linear() {
+                        let _ = writeln!(f, "{hz},{val:.6e}");
+                    } else {
+                        let _ = writeln!(f, "{hz},{val:.3}");
+                    }
                 }
-                self.set_notice(format!("Exported {n}-point sweep -> {}", path.display()));
+                self.set_notice(format!(
+                    "Exported {n}-point sweep ({}) -> {}",
+                    u.label(),
+                    path.display()
+                ));
             }
             Err(e) => self.set_error(format!("CSV write failed: {e}")),
         }
     }
+
+    // ========================================================================
+    // Tab 2: Signal Generator & CAL Output
+    // ========================================================================
 
     fn render_signal_gen_tab(&mut self, ui: &mut egui::Ui) {
         egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1356,11 +2551,18 @@ impl RfWorkbenchApp {
                     ui.end_row();
 
                     ui.label("Output Level:");
-                    ui.add(
-                        egui::Slider::new(&mut self.gen_level_dbm, -76.0..=-6.0)
-                            .step_by(0.5)
-                            .suffix(" dBm"),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::Slider::new(&mut self.gen_level_dbm, -76.0..=-6.0)
+                                .step_by(0.5)
+                                .suffix(" dBm"),
+                        );
+                        ui.monospace(format!(
+                            "({}, {})",
+                            DisplayUnit::Vrms.format_dbm(self.gen_level_dbm as f64),
+                            DisplayUnit::Dbuv.format_dbm(self.gen_level_dbm as f64)
+                        ));
+                    });
                     ui.end_row();
 
                     ui.label("Modulation:");
@@ -1461,7 +2663,6 @@ impl RfWorkbenchApp {
                     )
                     .clicked()
                 {
-                    // Apply latest input fields first, then enable output.
                     if let Ok(frequency_hz) = parse_freq_hz(&self.gen_freq_input) {
                         self.bridge.send(GuiCommand::ConfigureSignalGen {
                             device_id: self.selected_device_id.clone(),
@@ -1519,6 +2720,10 @@ impl RfWorkbenchApp {
         });
     }
 
+    // ========================================================================
+    // Tab 3: MicroSD Storage
+    // ========================================================================
+
     fn render_storage_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.label("Pattern:");
@@ -1535,9 +2740,7 @@ impl RfWorkbenchApp {
             }
             ui.separator();
             ui.label("Local save folder:");
-            ui.add(
-                egui::TextEdit::singleline(&mut self.sd_download_dir).desired_width(180.0),
-            );
+            ui.add(egui::TextEdit::singleline(&mut self.sd_download_dir).desired_width(180.0));
         });
         ui.separator();
 
@@ -1586,7 +2789,6 @@ impl RfWorkbenchApp {
                                     }
                                 });
 
-                                // Two-step delete confirmation
                                 if self.sd_pending_delete.as_deref() == Some(entry.name.as_str()) {
                                     ui.horizontal(|ui| {
                                         if ui
@@ -1606,7 +2808,10 @@ impl RfWorkbenchApp {
                                             self.sd_pending_delete = None;
                                         }
                                     });
-                                } else if ui.small_button("🗑").on_hover_text("Delete from SD").clicked()
+                                } else if ui
+                                    .small_button("🗑")
+                                    .on_hover_text("Delete from SD")
+                                    .clicked()
                                 {
                                     self.sd_pending_delete = Some(entry.name);
                                 }
@@ -1619,7 +2824,9 @@ impl RfWorkbenchApp {
         egui::CentralPanel::default().show_inside(ui, |ui| match &self.sd_preview {
             SdPreviewContent::None => {
                 ui.centered_and_justified(|ui| {
-                    ui.label("Select '👁 Preview' on any SD card .bmp screenshot or .csv sweep file.");
+                    ui.label(
+                        "Select '👁 Preview' on any SD card .bmp screenshot or .csv sweep file.",
+                    );
                 });
             }
             SdPreviewContent::Image {
@@ -1648,7 +2855,7 @@ impl RfWorkbenchApp {
                     Plot::new("sd_csv_preview_plot")
                         .height(260.0)
                         .x_axis_label("Frequency (MHz) / X")
-                        .y_axis_label("Level (dBm)")
+                        .y_axis_label("Level")
                         .show(ui, |plot_ui| {
                             plot_ui.line(
                                 Line::new(PlotPoints::from(csv_trace.clone()))
@@ -1669,6 +2876,10 @@ impl RfWorkbenchApp {
         });
     }
 
+    // ========================================================================
+    // Tab 4: Screen Mirror & Console
+    // ========================================================================
+
     fn render_screen_and_console_tab(&mut self, ui: &mut egui::Ui) {
         egui::SidePanel::left("screen_mirror_panel")
             .resizable(true)
@@ -1687,11 +2898,13 @@ impl RfWorkbenchApp {
                                 Ok(bytes) => {
                                     let path = PathBuf::from("tinysa_screen_capture.bmp");
                                     match fs::write(&path, &bytes) {
-                                        Ok(_) => self.status_line = format!(
-                                            "Saved screenshot -> {} ({} bytes)",
-                                            path.display(),
-                                            bytes.len()
-                                        ),
+                                        Ok(_) => {
+                                            self.status_line = format!(
+                                                "Saved screenshot -> {} ({} bytes)",
+                                                path.display(),
+                                                bytes.len()
+                                            )
+                                        }
                                         Err(e) => {
                                             self.status_line = format!("Save failed: {e}");
                                             self.is_error_status = true;
@@ -1720,7 +2933,9 @@ impl RfWorkbenchApp {
                         egui::vec2((tw as f32) * scale, (th as f32) * scale),
                     ));
                 } else {
-                    ui.label("Click '📷 Capture Screen Now' to fetch the 480×320 RGB565 framebuffer.");
+                    ui.label(
+                        "Click '📷 Capture Screen Now' to fetch the 480×320 RGB565 framebuffer.",
+                    );
                 }
 
                 if !self.raw_device_info.is_empty() {
@@ -1739,7 +2954,7 @@ impl RfWorkbenchApp {
                     egui::TextEdit::singleline(&mut self.console_input)
                         .desired_width(ui.available_width() - 135.0)
                         .font(egui::TextStyle::Monospace)
-                        .hint_text("help, status, marker, vbat, threads..."),
+                        .hint_text("help, status, marker, trace, vbat, threads..."),
                 );
                 let enter_pressed =
                     resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1831,7 +3046,6 @@ fn parse_csv_trace(csv_text: &str) -> Vec<[f64; 2]> {
             continue;
         };
         if let (Ok(mut x), Ok(y)) = (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
-            // Convert Hz to MHz if values look like raw Hz (> 100_000).
             if x > 100_000.0 {
                 x /= 1e6;
             }

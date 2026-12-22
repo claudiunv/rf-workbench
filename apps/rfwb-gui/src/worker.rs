@@ -9,18 +9,21 @@ use std::thread;
 use std::time::Duration;
 
 use rfwb_bus::{EventSubscriber, RpcClient};
+use rfwb_proto::analysis::{MarkerConfig, MarkerMode};
 use rfwb_proto::topics;
+use rfwb_proto::units::DisplayUnit;
 use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
-    ConfigureSignalGenRequest, ConnectDeviceRequest, DeviceStateEvent, DeviceSummary,
-    DisconnectDeviceRequest, GetDeviceInfoRequest, GetDeviceInfoResponse,
-    GetSignalGenStatusRequest, GetStreamStatusRequest, GetSweepRequest, InstrumentKind,
-    ListDevicesRequest, ListPortsRequest, ModulationType, OperatingMode, PingRequest,
-    PortDescriptor, RawCommandRequest, ScanRequest, SetAttenuationRequest, SetCalOutputRequest,
-    SetLnaRequest, SetOperatingModeRequest, SetRbwRequest, SetRemoteUiRequest, SetRfOutputRequest,
-    SetSweepRequest, SignalGenStatus, StartStreamRequest, StopStreamRequest, StorageDeleteRequest,
-    StorageFileEntry, StorageListRequest, StorageReadRequest, StreamStatus, SweepConfig,
-    SweepFrame,
+    ClearDeviceMarkersRequest, ConfigureSignalGenRequest, ConnectDeviceRequest,
+    DeviceMarkerAction, DeviceStateEvent, DeviceSummary, DisconnectDeviceRequest,
+    GetDeviceInfoRequest, GetDeviceInfoResponse, GetSignalGenStatusRequest,
+    GetStreamStatusRequest, GetSweepRequest, InstrumentKind, ListDevicesRequest,
+    ListPortsRequest, ModulationType, OperatingMode, PingRequest, PortDescriptor,
+    RawCommandRequest, ScanRequest, SetAttenuationRequest, SetCalOutputRequest,
+    SetDeviceMarkerRequest, SetLevelUnitRequest, SetLnaRequest, SetOperatingModeRequest,
+    SetRbwRequest, SetRemoteUiRequest, SetRfOutputRequest, SetSweepRequest, SignalGenStatus,
+    StartStreamRequest, StopStreamRequest, StorageDeleteRequest, StorageFileEntry,
+    StorageListRequest, StorageReadRequest, StreamStatus, SweepConfig, SweepFrame,
 };
 
 #[derive(Debug)]
@@ -75,6 +78,14 @@ pub enum GuiCommand {
         device_id: String,
         ui_enabled: bool,
         banner: String,
+    },
+    SetLevelUnit {
+        device_id: String,
+        unit: DisplayUnit,
+    },
+    SyncMarkersToDevice {
+        device_id: String,
+        markers: Vec<MarkerConfig>,
     },
     SetOperatingMode {
         device_id: String,
@@ -546,6 +557,92 @@ fn execute_gui_cmd(
                 } else {
                     "Fast remote mode enabled (device LCD drawing off)".into()
                 }),
+            );
+        }
+
+        GuiCommand::SetLevelUnit { device_id, unit } => {
+            client
+                .call(Command::SetLevelUnit(SetLevelUnitRequest {
+                    device_id,
+                    unit: unit.to_proto() as i32,
+                }))
+                .map_err(|e| e.to_string())?;
+            send_event(
+                evt_tx,
+                ctx,
+                GuiEvent::StatusNotice(format!(
+                    "Display unit set to {} (synced `trace {}` to device)",
+                    unit,
+                    unit.tinysa_trace_word()
+                )),
+            );
+        }
+
+        GuiCommand::SyncMarkersToDevice { device_id, markers } => {
+            client
+                .call(Command::ClearDeviceMarkers(ClearDeviceMarkersRequest {
+                    device_id: device_id.clone(),
+                }))
+                .map_err(|e| e.to_string())?;
+
+            let mut synced = 0usize;
+            for m in markers.iter().filter(|m| m.enabled) {
+                let id = m.id as u32;
+                let (action, freq_hz) = match m.mode {
+                    MarkerMode::PeakTrack => (DeviceMarkerAction::Peak, 0),
+                    MarkerMode::Normal | MarkerMode::MinTrack => {
+                        (DeviceMarkerAction::SetFreq, m.target_freq_hz)
+                    }
+                };
+                client
+                    .call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                        device_id: device_id.clone(),
+                        marker_id: id,
+                        action: action as i32,
+                        frequency_hz: freq_hz,
+                        flag_enabled: false,
+                        delta_ref_id: 0,
+                    }))
+                    .map_err(|e| e.to_string())?;
+
+                if m.mode == MarkerMode::PeakTrack {
+                    let _ = client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                        device_id: device_id.clone(),
+                        marker_id: id,
+                        action: DeviceMarkerAction::Tracking as i32,
+                        frequency_hz: 0,
+                        flag_enabled: true,
+                        delta_ref_id: 0,
+                    }));
+                }
+                if m.noise_marker {
+                    let _ = client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                        device_id: device_id.clone(),
+                        marker_id: id,
+                        action: DeviceMarkerAction::Noise as i32,
+                        frequency_hz: 0,
+                        flag_enabled: true,
+                        delta_ref_id: 0,
+                    }));
+                }
+                if let Some(ref_id) = m.delta_ref_id {
+                    let _ = client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                        device_id: device_id.clone(),
+                        marker_id: id,
+                        action: DeviceMarkerAction::Delta as i32,
+                        frequency_hz: 0,
+                        flag_enabled: false,
+                        delta_ref_id: ref_id as u32,
+                    }));
+                }
+                synced += 1;
+            }
+            send_event(
+                evt_tx,
+                ctx,
+                GuiEvent::StatusNotice(format!(
+                    "Synced {synced} marker(s) to TinySA LCD"
+                )),
             );
         }
 

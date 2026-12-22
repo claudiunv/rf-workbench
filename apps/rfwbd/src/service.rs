@@ -9,22 +9,25 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use driver_tinysa::{
-    OperatingModeKind, SignalGenState, SignalGenUpdate, SignalModulation, TinySaDriver,
-    TinySaError, TinySaKind, TinySaProfile,
+    HwMarker, HwMarkerOp, OperatingModeKind, SignalGenState, SignalGenUpdate, SignalModulation,
+    TinySaDriver, TinySaError, TinySaKind, TinySaProfile, TinySaUnit,
 };
 use rfwb_bus::{EventPublisher, RpcHandler};
 use rfwb_proto::topics;
 use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
-    CaptureScreenResponse, ConfigureSignalGenRequest, ConfigureSignalGenResponse,
-    ConnectDeviceRequest, ConnectDeviceResponse, DeviceStateEvent, DeviceSummary,
+    CaptureScreenResponse, ClearDeviceMarkersRequest, ClearDeviceMarkersResponse,
+    ConfigureSignalGenRequest, ConfigureSignalGenResponse, ConnectDeviceRequest,
+    ConnectDeviceResponse, DeviceMarkerAction, DeviceMarkerEntry, DeviceStateEvent, DeviceSummary,
     DisconnectDeviceRequest, DisconnectDeviceResponse, ErrorCode, GetDeviceInfoRequest,
-    GetDeviceInfoResponse, GetSignalGenStatusRequest, GetSignalGenStatusResponse,
+    GetDeviceInfoResponse, GetDeviceMarkersRequest, GetDeviceMarkersResponse, GetLevelUnitRequest,
+    GetLevelUnitResponse, GetSignalGenStatusRequest, GetSignalGenStatusResponse,
     GetStreamStatusRequest, GetStreamStatusResponse, GetSweepRequest, GetSweepResponse,
-    InstrumentKind, ListDevicesResponse, ListPortsRequest, ListPortsResponse, ModulationType,
-    OperatingMode, PingResponse, PixelFormat, PortDescriptor, RawCommandRequest,
+    InstrumentKind, LevelUnit, ListDevicesResponse, ListPortsRequest, ListPortsResponse,
+    ModulationType, OperatingMode, PingResponse, PixelFormat, PortDescriptor, RawCommandRequest,
     RawCommandResponse, RpcError, RpcRequest, RpcResponse, ScanRequest, ScanResponse,
     SetAttenuationRequest, SetAttenuationResponse, SetCalOutputRequest, SetCalOutputResponse,
+    SetDeviceMarkerRequest, SetDeviceMarkerResponse, SetLevelUnitRequest, SetLevelUnitResponse,
     SetLnaRequest, SetLnaResponse, SetOperatingModeRequest, SetOperatingModeResponse,
     SetPausedRequest, SetPausedResponse, SetRbwRequest, SetRbwResponse, SetRemoteUiRequest,
     SetRemoteUiResponse, SetRfOutputRequest, SetRfOutputResponse, SetSweepRequest,
@@ -154,7 +157,9 @@ impl WorkbenchService {
         driver: TinySaDriver<Box<dyn IoStream>>,
     ) -> Result<DeviceSummary, RpcError> {
         let sig = driver.signal_gen_state();
-        let summary = summary_from_tinysa(&device_id, &port_path, driver.profile(), false, sig);
+        let unit = driver.active_unit();
+        let summary =
+            summary_from_tinysa(&device_id, &port_path, driver.profile(), false, sig, unit);
         let mut map = self.sessions.lock().unwrap();
 
         if map.contains_key(&device_id) {
@@ -187,6 +192,7 @@ impl WorkbenchService {
             false,
             OperatingMode::SpectrumAnalyzer,
             false,
+            map_unit_to_proto(unit),
             "connected",
         );
         Ok(summary)
@@ -234,6 +240,7 @@ impl WorkbenchService {
                     false,
                     OperatingMode::Unspecified,
                     false,
+                    LevelUnit::Unspecified,
                     "USB device disconnected (powered off or unplugged)",
                 );
             }
@@ -317,6 +324,7 @@ impl WorkbenchService {
                             session.stream.active.load(Ordering::Relaxed),
                             OperatingMode::SpectrumAnalyzer,
                             false,
+                            LevelUnit::Dbm,
                             "reconnected after USB power-cycle",
                         );
                         let retry_res = match &mut *guard {
@@ -340,6 +348,7 @@ impl WorkbenchService {
                     false,
                     OperatingMode::Unspecified,
                     false,
+                    LevelUnit::Unspecified,
                     "USB connection lost (device powered off or unplugged)",
                 );
                 warn!(device_id = %id, port = %port, "USB connection lost; session evicted");
@@ -376,6 +385,7 @@ impl WorkbenchService {
         stream_active: bool,
         operating_mode: OperatingMode,
         rf_output_enabled: bool,
+        active_unit: LevelUnit,
         msg: &str,
     ) {
         let now = now_unix_ms();
@@ -390,6 +400,7 @@ impl WorkbenchService {
                 stream_active,
                 operating_mode: operating_mode as i32,
                 rf_output_enabled,
+                active_unit: active_unit as i32,
             })),
         };
         if let Err(err) = self
@@ -400,7 +411,13 @@ impl WorkbenchService {
         }
     }
 
-    fn publish_session_snapshot(&self, session: &ManagedSession, sig: SignalGenState, msg: &str) {
+    fn publish_session_snapshot(
+        &self,
+        session: &ManagedSession,
+        sig: SignalGenState,
+        unit: TinySaUnit,
+        msg: &str,
+    ) {
         self.publish_device_state(
             &session.device_id,
             true,
@@ -408,6 +425,7 @@ impl WorkbenchService {
             session.stream.active.load(Ordering::Relaxed),
             map_mode_to_proto(sig.mode),
             sig.rf_output_enabled,
+            map_unit_to_proto(unit),
             msg,
         );
     }
@@ -515,6 +533,7 @@ impl WorkbenchService {
             false,
             OperatingMode::Unspecified,
             false,
+            LevelUnit::Unspecified,
             "disconnected",
         );
         info!(device_id = %id, "disconnected session");
@@ -537,6 +556,7 @@ impl WorkbenchService {
                         drv.profile(),
                         stream_active,
                         drv.signal_gen_state(),
+                        drv.active_unit(),
                     ));
                 }
             }
@@ -549,11 +569,17 @@ impl WorkbenchService {
         &self,
         req: GetDeviceInfoRequest,
     ) -> Result<GetDeviceInfoResponse, RpcError> {
-        let (session, (prof, battery_mv, sig)) = self.with_tinysa(&req.device_id, |drv| {
-            let _ = drv.refresh_profile()?;
-            let battery_mv = drv.battery_mv().unwrap_or(0);
-            Ok((drv.profile().clone(), battery_mv, drv.signal_gen_state()))
-        })?;
+        let (session, (prof, battery_mv, sig, unit)) =
+            self.with_tinysa(&req.device_id, |drv| {
+                let _ = drv.refresh_profile()?;
+                let battery_mv = drv.battery_mv().unwrap_or(0);
+                Ok((
+                    drv.profile().clone(),
+                    battery_mv,
+                    drv.signal_gen_state(),
+                    drv.active_unit(),
+                ))
+            })?;
 
         let stream_active = session.stream.active.load(Ordering::Relaxed);
         Ok(GetDeviceInfoResponse {
@@ -563,6 +589,7 @@ impl WorkbenchService {
                 &prof,
                 stream_active,
                 sig,
+                unit,
             )),
             raw_version: prof.raw_version,
             raw_info: prof.raw_info,
@@ -571,9 +598,9 @@ impl WorkbenchService {
     }
 
     fn handle_raw_command(&self, req: RawCommandRequest) -> Result<RawCommandResponse, RpcError> {
-        let (session, (reply, sig)) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, (reply, sig, unit)) = self.with_tinysa(&req.device_id, |drv| {
             let r = drv.raw_command(&req.command)?;
-            Ok((r, drv.signal_gen_state()))
+            Ok((r, drv.signal_gen_state(), drv.active_unit()))
         })?;
         if reply.ui_resumed {
             self.publish_device_state(
@@ -583,6 +610,7 @@ impl WorkbenchService {
                 session.stream.active.load(Ordering::Relaxed),
                 map_mode_to_proto(sig.mode),
                 sig.rf_output_enabled,
+                map_unit_to_proto(unit),
                 "local UI resumed on device",
             );
         }
@@ -716,7 +744,7 @@ impl WorkbenchService {
     }
 
     fn handle_scan(&self, req: ScanRequest) -> Result<ScanResponse, RpcError> {
-        let (session, levels) = self.with_tinysa(&req.device_id, |drv| {
+        let (session, (levels, is_raw)) = self.with_tinysa(&req.device_id, |drv| {
             if drv.signal_gen_state().rf_output_enabled {
                 return Err(TinySaError::InvalidParameter(
                     "cannot run spectrum scan while Signal Generator RF output is ON".into(),
@@ -725,7 +753,8 @@ impl WorkbenchService {
             if drv.signal_gen_state().mode == OperatingModeKind::SignalGenerator {
                 drv.set_operating_mode(OperatingModeKind::SpectrumAnalyzer)?;
             }
-            drv.scan_raw(req.start_hz, req.stop_hz, req.points)
+            let lvls = drv.scan_raw(req.start_hz, req.stop_hz, req.points)?;
+            Ok((lvls, drv.active_unit() == TinySaUnit::Raw))
         })?;
 
         let timestamp_unix_ms = now_unix_ms();
@@ -737,6 +766,7 @@ impl WorkbenchService {
             stop_hz: req.stop_hz,
             levels_dbm: levels,
             sequence,
+            is_raw,
         };
 
         if req.publish_stream {
@@ -769,6 +799,85 @@ impl WorkbenchService {
         })
     }
 
+    fn handle_set_level_unit(
+        &self,
+        req: SetLevelUnitRequest,
+    ) -> Result<SetLevelUnitResponse, RpcError> {
+        let proto_unit = LevelUnit::try_from(req.unit).unwrap_or(LevelUnit::Unspecified);
+        let target = map_proto_to_unit(proto_unit)?;
+        let (session, (applied, sig)) = self.with_tinysa(&req.device_id, |drv| {
+            let u = drv.set_trace_unit(target)?;
+            Ok((u, drv.signal_gen_state()))
+        })?;
+        self.publish_session_snapshot(&session, sig, applied, "display unit updated");
+        Ok(SetLevelUnitResponse {
+            unit: map_unit_to_proto(applied) as i32,
+        })
+    }
+
+    fn handle_get_level_unit(
+        &self,
+        req: GetLevelUnitRequest,
+    ) -> Result<GetLevelUnitResponse, RpcError> {
+        let (_session, unit) = self.with_tinysa(&req.device_id, |drv| Ok(drv.active_unit()))?;
+        Ok(GetLevelUnitResponse {
+            unit: map_unit_to_proto(unit) as i32,
+        })
+    }
+
+    fn handle_get_device_markers(
+        &self,
+        req: GetDeviceMarkersRequest,
+    ) -> Result<GetDeviceMarkersResponse, RpcError> {
+        let (_session, (markers, unit)) = self.with_tinysa(&req.device_id, |drv| {
+            Ok((drv.get_markers()?, drv.active_unit()))
+        })?;
+        Ok(GetDeviceMarkersResponse {
+            markers: markers.into_iter().map(hw_marker_to_proto).collect(),
+            device_unit: map_unit_to_proto(unit) as i32,
+        })
+    }
+
+    fn handle_set_device_marker(
+        &self,
+        req: SetDeviceMarkerRequest,
+    ) -> Result<SetDeviceMarkerResponse, RpcError> {
+        let action =
+            DeviceMarkerAction::try_from(req.action).unwrap_or(DeviceMarkerAction::Unspecified);
+        let op = match action {
+            DeviceMarkerAction::On => HwMarkerOp::On,
+            DeviceMarkerAction::Off => HwMarkerOp::Off,
+            DeviceMarkerAction::Peak => HwMarkerOp::Peak,
+            DeviceMarkerAction::SetFreq => HwMarkerOp::SetFreq(req.frequency_hz),
+            DeviceMarkerAction::Tracking => HwMarkerOp::Tracking(req.flag_enabled),
+            DeviceMarkerAction::Noise => HwMarkerOp::Noise(req.flag_enabled),
+            DeviceMarkerAction::Delta => HwMarkerOp::Delta(req.delta_ref_id),
+            DeviceMarkerAction::DeltaOff => HwMarkerOp::DeltaOff,
+            DeviceMarkerAction::Unspecified => {
+                return Err(rpc_err(
+                    ErrorCode::InvalidArgument,
+                    "device marker action must be specified",
+                ))
+            }
+        };
+
+        let (_session, (markers, unit)) = self.with_tinysa(&req.device_id, |drv| {
+            Ok((drv.set_marker(req.marker_id, op)?, drv.active_unit()))
+        })?;
+        Ok(SetDeviceMarkerResponse {
+            markers: markers.into_iter().map(hw_marker_to_proto).collect(),
+            device_unit: map_unit_to_proto(unit) as i32,
+        })
+    }
+
+    fn handle_clear_device_markers(
+        &self,
+        req: ClearDeviceMarkersRequest,
+    ) -> Result<ClearDeviceMarkersResponse, RpcError> {
+        self.with_tinysa(&req.device_id, |drv| drv.clear_markers())?;
+        Ok(ClearDeviceMarkersResponse {})
+    }
+
     // ========================================================================
     // Continuous Background Sweep Streaming RPCs
     // ========================================================================
@@ -777,7 +886,7 @@ impl WorkbenchService {
         &self,
         req: StartStreamRequest,
     ) -> Result<StartStreamResponse, RpcError> {
-        let (session, (resolved_start, resolved_stop, resolved_points, sig)) =
+        let (session, (resolved_start, resolved_stop, resolved_points, sig, unit)) =
             self.with_tinysa(&req.device_id, |drv| {
                 if drv.signal_gen_state().rf_output_enabled {
                     return Err(TinySaError::InvalidParameter(
@@ -809,7 +918,13 @@ impl WorkbenchService {
                     req.points
                 };
 
-                Ok((start_hz, stop_hz, points, drv.signal_gen_state()))
+                Ok((
+                    start_hz,
+                    stop_hz,
+                    points,
+                    drv.signal_gen_state(),
+                    drv.active_unit(),
+                ))
             })?;
 
         let new_params = StreamParams {
@@ -860,7 +975,7 @@ impl WorkbenchService {
             })?;
 
         *session.stream.worker.lock().unwrap() = Some(handle);
-        self.publish_session_snapshot(&session, sig, "sweep stream started");
+        self.publish_session_snapshot(&session, sig, unit, "sweep stream started");
         info!(
             device_id = %session.device_id,
             start_hz = resolved_start,
@@ -879,13 +994,13 @@ impl WorkbenchService {
         let session = self.resolve_session(&req.device_id)?;
         session.stream.stop_and_join();
 
-        let sig = {
+        let (sig, unit) = {
             let guard = session.driver.lock().unwrap();
             match &*guard {
-                InstrumentDriver::TinySa(drv) => drv.signal_gen_state(),
+                InstrumentDriver::TinySa(drv) => (drv.signal_gen_state(), drv.active_unit()),
             }
         };
-        self.publish_session_snapshot(&session, sig, "sweep stream stopped");
+        self.publish_session_snapshot(&session, sig, unit, "sweep stream stopped");
         info!(device_id = %session.device_id, "stopped background sweep stream");
 
         Ok(StopStreamResponse {
@@ -932,9 +1047,11 @@ impl WorkbenchService {
             session.stream.stop_and_join();
         }
 
-        let (session, state) =
-            self.with_tinysa(&session.device_id, |drv| drv.set_operating_mode(target_mode))?;
-        self.publish_session_snapshot(&session, state, "operating mode changed");
+        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
+            let s = drv.set_operating_mode(target_mode)?;
+            Ok((s, drv.active_unit()))
+        })?;
+        self.publish_session_snapshot(&session, state, unit, "operating mode changed");
 
         Ok(SetOperatingModeResponse {
             status: Some(siggen_to_proto(state)),
@@ -967,9 +1084,11 @@ impl WorkbenchService {
             fm_deviation_hz: req.fm_deviation_hz,
         };
 
-        let (session, state) =
-            self.with_tinysa(&session.device_id, |drv| drv.configure_signal_gen(update))?;
-        self.publish_session_snapshot(&session, state, "signal generator configured");
+        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
+            let s = drv.configure_signal_gen(update)?;
+            Ok((s, drv.active_unit()))
+        })?;
+        self.publish_session_snapshot(&session, state, unit, "signal generator configured");
 
         Ok(ConfigureSignalGenResponse {
             status: Some(siggen_to_proto(state)),
@@ -985,14 +1104,16 @@ impl WorkbenchService {
             session.stream.stop_and_join();
         }
 
-        let (session, state) =
-            self.with_tinysa(&session.device_id, |drv| drv.set_rf_output(req.enabled))?;
+        let (session, (state, unit)) = self.with_tinysa(&session.device_id, |drv| {
+            let s = drv.set_rf_output(req.enabled)?;
+            Ok((s, drv.active_unit()))
+        })?;
         let msg = if state.rf_output_enabled {
             "RF generator output ENABLED"
         } else {
             "RF generator output disabled"
         };
-        self.publish_session_snapshot(&session, state, msg);
+        self.publish_session_snapshot(&session, state, unit, msg);
         info!(
             device_id = %session.device_id,
             rf_output = state.rf_output_enabled,
@@ -1045,13 +1166,14 @@ fn run_sweep_stream_worker(session: Arc<ManagedSession>, publisher: EventPublish
                         ))
                     } else {
                         drv.scan_raw(params.start_hz, params.stop_hz, params.points)
+                            .map(|lvls| (lvls, drv.active_unit() == TinySaUnit::Raw))
                     }
                 }
             }
         };
 
         match scan_res {
-            Ok(levels) => {
+            Ok((levels, is_raw)) => {
                 let timestamp_unix_ms = now_unix_ms();
                 let sequence = session.sweep_seq.fetch_add(1, Ordering::Relaxed) + 1;
                 session
@@ -1066,6 +1188,7 @@ fn run_sweep_stream_worker(session: Arc<ManagedSession>, publisher: EventPublish
                     stop_hz: params.stop_hz,
                     levels_dbm: levels,
                     sequence,
+                    is_raw,
                 };
                 let ev = StreamEvent {
                     timestamp_unix_ms,
@@ -1094,6 +1217,7 @@ fn run_sweep_stream_worker(session: Arc<ManagedSession>, publisher: EventPublish
                             stream_active: false,
                             operating_mode: OperatingMode::SpectrumAnalyzer as i32,
                             rf_output_enabled: false,
+                            active_unit: LevelUnit::Unspecified as i32,
                         })),
                     },
                 );
@@ -1165,6 +1289,21 @@ impl RpcHandler for WorkbenchService {
             Some(Command::CaptureScreen(r)) => {
                 self.handle_capture_screen(r).map(RpcResult::CaptureScreen)
             }
+            Some(Command::SetLevelUnit(r)) => {
+                self.handle_set_level_unit(r).map(RpcResult::SetLevelUnit)
+            }
+            Some(Command::GetLevelUnit(r)) => {
+                self.handle_get_level_unit(r).map(RpcResult::GetLevelUnit)
+            }
+            Some(Command::GetDeviceMarkers(r)) => self
+                .handle_get_device_markers(r)
+                .map(RpcResult::GetDeviceMarkers),
+            Some(Command::SetDeviceMarker(r)) => self
+                .handle_set_device_marker(r)
+                .map(RpcResult::SetDeviceMarker),
+            Some(Command::ClearDeviceMarkers(r)) => self
+                .handle_clear_device_markers(r)
+                .map(RpcResult::ClearDeviceMarkers),
             Some(Command::StartStream(r)) => {
                 self.handle_start_stream(r).map(RpcResult::StartStream)
             }
@@ -1251,12 +1390,50 @@ fn siggen_to_proto(s: SignalGenState) -> SignalGenStatus {
     }
 }
 
+fn map_unit_to_proto(u: TinySaUnit) -> LevelUnit {
+    match u {
+        TinySaUnit::Dbm => LevelUnit::Dbm,
+        TinySaUnit::Dbmv => LevelUnit::Dbmv,
+        TinySaUnit::Dbuv => LevelUnit::Dbuv,
+        TinySaUnit::Vrms => LevelUnit::Vrms,
+        TinySaUnit::Vpp => LevelUnit::Vpp,
+        TinySaUnit::Watt => LevelUnit::Watt,
+        TinySaUnit::Raw => LevelUnit::Raw,
+    }
+}
+
+fn map_proto_to_unit(u: LevelUnit) -> Result<TinySaUnit, RpcError> {
+    match u {
+        LevelUnit::Dbm => Ok(TinySaUnit::Dbm),
+        LevelUnit::Dbmv => Ok(TinySaUnit::Dbmv),
+        LevelUnit::Dbuv => Ok(TinySaUnit::Dbuv),
+        LevelUnit::Vrms => Ok(TinySaUnit::Vrms),
+        LevelUnit::Vpp => Ok(TinySaUnit::Vpp),
+        LevelUnit::Watt => Ok(TinySaUnit::Watt),
+        LevelUnit::Raw => Ok(TinySaUnit::Raw),
+        LevelUnit::Unspecified => Err(rpc_err(
+            ErrorCode::InvalidArgument,
+            "level unit must be specified",
+        )),
+    }
+}
+
+fn hw_marker_to_proto(m: HwMarker) -> DeviceMarkerEntry {
+    DeviceMarkerEntry {
+        marker_id: m.id,
+        point_index: m.point_index,
+        frequency_hz: m.frequency_hz,
+        value_in_device_unit: m.value,
+    }
+}
+
 fn summary_from_tinysa(
     device_id: &str,
     port_path: &str,
     prof: &TinySaProfile,
     stream_active: bool,
     sig: SignalGenState,
+    unit: TinySaUnit,
 ) -> DeviceSummary {
     let model = match prof.kind {
         TinySaKind::Basic => TinySaModel::Basic,
@@ -1274,6 +1451,8 @@ fn summary_from_tinysa(
         stream_active,
         operating_mode: map_mode_to_proto(sig.mode) as i32,
         rf_output_enabled: sig.rf_output_enabled,
+        active_unit: map_unit_to_proto(unit) as i32,
+        max_markers: prof.max_markers,
     }
 }
 

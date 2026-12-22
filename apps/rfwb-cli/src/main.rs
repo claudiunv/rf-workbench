@@ -8,15 +8,22 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 use rfwb_bus::{EventSubscriber, RpcClient};
+use rfwb_proto::analysis::{
+    find_top_peaks, measure_am_depth, measure_channel_power, measure_harmonics_thd,
+    measure_ndb_bandwidth, measure_occupied_bw, measure_oip3, measure_phase_noise, measure_snr,
+};
 use rfwb_proto::bmp::encode_rgb888_to_bmp;
 use rfwb_proto::freq::{format_freq_hz, parse_freq_hz};
+use rfwb_proto::units::DisplayUnit;
 use rfwb_proto::v1::{
     rpc_request::Command, rpc_response::Result as RpcResult, stream_event, CaptureScreenRequest,
-    ConfigureSignalGenRequest, ConnectDeviceRequest, DisconnectDeviceRequest, GetDeviceInfoRequest,
-    GetSignalGenStatusRequest, GetStreamStatusRequest, GetSweepRequest, InstrumentKind,
-    ListDevicesRequest, ListPortsRequest, ModulationType, OperatingMode, PingRequest, PixelFormat,
-    RawCommandRequest, ScanRequest, SetAttenuationRequest, SetCalOutputRequest, SetLnaRequest,
-    SetOperatingModeRequest, SetPausedRequest, SetRbwRequest, SetRemoteUiRequest,
+    ClearDeviceMarkersRequest, ConfigureSignalGenRequest, ConnectDeviceRequest,
+    DeviceMarkerAction, DisconnectDeviceRequest, GetDeviceInfoRequest, GetDeviceMarkersRequest,
+    GetLevelUnitRequest, GetSignalGenStatusRequest, GetStreamStatusRequest, GetSweepRequest,
+    InstrumentKind, LevelUnit, ListDevicesRequest, ListPortsRequest, ModulationType,
+    OperatingMode, PingRequest, PixelFormat, RawCommandRequest, ScanRequest,
+    SetAttenuationRequest, SetCalOutputRequest, SetDeviceMarkerRequest, SetLevelUnitRequest,
+    SetLnaRequest, SetOperatingModeRequest, SetPausedRequest, SetRbwRequest, SetRemoteUiRequest,
     SetRfOutputRequest, SetSweepRequest, SignalGenStatus, StartStreamRequest, StopStreamRequest,
     StorageDeleteRequest, StorageListRequest, StorageReadRequest,
 };
@@ -49,25 +56,21 @@ enum TopCommand {
 
     /// Discover attached USB serial RF instruments on the daemon host
     Ports {
-        /// Include non-RF / unknown serial ports
         #[arg(long)]
         all: bool,
     },
 
     /// Connect the daemon to a USB instrument
     Connect {
-        /// Serial port path (e.g. /dev/ttyACM0). Auto-selects first RF port if omitted.
         #[arg(short, long)]
         port: Option<String>,
 
-        /// Logical device ID to assign (e.g. ultra0)
         #[arg(long)]
         id: Option<String>,
     },
 
     /// Close an active instrument connection in the daemon
     Disconnect {
-        /// Logical device ID (uses the sole connected device if omitted)
         #[arg(long)]
         id: Option<String>,
     },
@@ -75,7 +78,7 @@ enum TopCommand {
     /// List instruments currently connected in `rfwbd`
     Devices,
 
-    /// Display model, firmware, hardware version, and battery voltage
+    /// Display model, firmware, hardware version, active unit, and battery voltage
     Info {
         #[arg(long)]
         id: Option<String>,
@@ -96,7 +99,7 @@ enum TopCommand {
         action: SdAction,
     },
 
-    /// TinySA control, streaming, signal generator, and screen capture
+    /// TinySA control, units, markers, automated measurements, streaming, and signal generator
     Tinysa {
         #[command(subcommand)]
         action: TinySaAction,
@@ -104,9 +107,12 @@ enum TopCommand {
 
     /// Subscribe to the live NNG PUB/SUB stream and print events in real time
     Monitor {
-        /// Topic prefix filter (defaults to "rfwb." for all events)
         #[arg(long, default_value = topics::ROOT_PREFIX)]
         topic: String,
+
+        /// Display unit for peak readouts (`dBm`, `dBmV`, `dBmuV`, `Vrms`, `Vpp`, `Watt`, `RAW`)
+        #[arg(long, default_value = "dBm")]
+        unit: DisplayUnit,
     },
 }
 
@@ -117,7 +123,6 @@ enum SdAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// Optional filename glob pattern (e.g. "*.bmp" or "*.csv")
         pattern: Option<String>,
     },
 
@@ -126,10 +131,8 @@ enum SdAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// Filename on the SD card (e.g. "-0.bmp")
         remote_file: String,
 
-        /// Destination path on the PC (defaults to `./<remote_file>`)
         local_path: Option<PathBuf>,
     },
 
@@ -138,7 +141,6 @@ enum SdAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// Filename on the SD card to delete
         remote_file: String,
     },
 }
@@ -151,9 +153,7 @@ enum OnOff {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ModeArg {
-    /// Spectrum Analyzer (`mode low input`, RF output forced OFF)
     Sa,
-    /// Signal Generator (`mode low output`, RF output defaults OFF)
     Gen,
 }
 
@@ -166,6 +166,15 @@ enum ModArg {
 
 #[derive(Debug, Subcommand)]
 enum TinySaAction {
+    /// Query or set the active level unit (`dBm`, `dBmV`, `dBmuV`, `Vrms`, `Vpp`, `Watt`, `RAW`)
+    Unit {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Unit to apply on the device (`dBm`, `dBmV`, `dBmuV`/`dBuV`, `Vrms`, `Vpp`, `Watt`, `RAW`). Omit to query.
+        unit: Option<DisplayUnit>,
+    },
+
     /// Read or configure sweep start/stop frequency (e.g. `--start 144M --stop 148M`)
     Sweep {
         #[arg(long)]
@@ -186,7 +195,6 @@ enum TinySaAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// Either "auto" or an integer 0..=31
         value: String,
     },
 
@@ -225,12 +233,11 @@ enum TinySaAction {
 
         state: OnOff,
 
-        /// Optional banner text displayed on the TinySA Ultra screen while `ui off`
         #[arg(long, default_value = "RF Workbench")]
         banner: String,
     },
 
-    /// Run a single binary `scanraw` sweep, print peak/floor summary, optionally save CSV
+    /// Run a single binary `scanraw` sweep, print summary in the chosen unit, and optionally save CSV
     Scan {
         #[arg(long)]
         id: Option<String>,
@@ -244,11 +251,50 @@ enum TinySaAction {
         #[arg(long, default_value_t = 0)]
         points: u32,
 
+        /// Display & CSV output unit (`dBm`, `dBmV`, `dBmuV`, `Vrms`, `Vpp`, `Watt`, `RAW`)
+        #[arg(long, default_value = "dBm")]
+        unit: DisplayUnit,
+
         #[arg(long)]
         csv: Option<PathBuf>,
 
         #[arg(long)]
         no_publish: bool,
+    },
+
+    /// Control hardware markers (`1..8` on TinySA Ultra, `1..4` on Basic)
+    Marker {
+        #[command(subcommand)]
+        cmd: MarkerAction,
+    },
+
+    /// Run automated RF spectrum measurements (Harmonics/THD, Channel Power/ACPR, OBW, -N dB BW, SNR, OIP3, AM Depth, Phase Noise, Peaks)
+    Measure {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// Sweep start frequency (uses current device sweep if omitted)
+        #[arg(long)]
+        start: Option<String>,
+
+        /// Sweep stop frequency (uses current device sweep if omitted)
+        #[arg(long)]
+        stop: Option<String>,
+
+        /// Sweep points (defaults to 450)
+        #[arg(long, default_value_t = 450)]
+        points: u32,
+
+        /// Assumed RBW in kHz for noise-density & integrated power normalization (0 = bin width)
+        #[arg(long, default_value_t = 0.0)]
+        rbw_khz: f64,
+
+        /// Display unit for absolute level readouts (`dBm`, `dBmV`, `dBmuV`, `Vrms`, `Vpp`, `Watt`, `RAW`)
+        #[arg(long, default_value = "dBm")]
+        unit: DisplayUnit,
+
+        #[command(subcommand)]
+        kind: MeasureAction,
     },
 
     /// Manage continuous background sweep streaming published on NNG PUB0
@@ -276,7 +322,6 @@ enum TinySaAction {
         #[arg(long)]
         id: Option<String>,
 
-        /// "off" or frequency in MHz (1, 2, 3, 4, 10, 15, 30)
         freq_mhz: String,
     },
 
@@ -290,36 +335,162 @@ enum TinySaAction {
 }
 
 #[derive(Debug, Subcommand)]
+enum MarkerAction {
+    /// List active hardware markers on the TinySA
+    Ls {
+        #[arg(long)]
+        id: Option<String>,
+    },
+
+    /// Position or toggle a hardware marker (`on`, `off`, `peak`, or a frequency like `145.5M`)
+    Set {
+        #[arg(long)]
+        id: Option<String>,
+
+        /// 1-based marker number (1..8 on Ultra, 1..4 on Basic)
+        marker_id: u32,
+
+        /// "on", "off", "peak", or a frequency (e.g. "145.5M")
+        target: String,
+    },
+
+    /// Configure delta marker relative to another marker (`1..8` or `off`)
+    Delta {
+        #[arg(long)]
+        id: Option<String>,
+
+        marker_id: u32,
+
+        /// Reference marker number (1..8) or "off"
+        reference: String,
+    },
+
+    /// Toggle peak tracking on a hardware marker
+    Tracking {
+        #[arg(long)]
+        id: Option<String>,
+
+        marker_id: u32,
+
+        state: OnOff,
+    },
+
+    /// Toggle 1 Hz noise density normalization on a hardware marker
+    Noise {
+        #[arg(long)]
+        id: Option<String>,
+
+        marker_id: u32,
+
+        state: OnOff,
+    },
+
+    /// Disable all hardware markers (`marker off`)
+    Clear {
+        #[arg(long)]
+        id: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum MeasureAction {
+    /// Multi-peak table (up to N distinct peaks sorted strongest-first)
+    Peaks {
+        #[arg(long, default_value_t = 6)]
+        count: usize,
+
+        #[arg(long, default_value_t = 6.0)]
+        prominence_db: f64,
+    },
+
+    /// Fundamental + harmonics suppression (dBc) and Total Harmonic Distortion (THD %)
+    Harmonics {
+        /// Optional fundamental carrier frequency hint (e.g. 14.2M)
+        #[arg(long)]
+        fundamental: Option<String>,
+
+        #[arg(long, default_value_t = 5)]
+        orders: u32,
+    },
+
+    /// Main & Lower/Upper Adjacent Channel Power and ACPR (dBc)
+    ChannelPower {
+        #[arg(long)]
+        center: Option<String>,
+
+        #[arg(long)]
+        width: Option<String>,
+    },
+
+    /// ITU Occupied Bandwidth containing X% (default 99%) of total power
+    Obw {
+        #[arg(long, default_value_t = 99.0)]
+        percent: f64,
+    },
+
+    /// -N dB passband / signal bandwidth and loaded Q-factor (default -3 dB)
+    Bandwidth {
+        #[arg(long, default_value_t = 3.0)]
+        drop_db: f64,
+    },
+
+    /// Carrier Signal-to-Noise Ratio (dB) and Noise Floor
+    Snr,
+
+    /// Two-Tone Third-Order Intercept (OIP3 & IMD3 dBc)
+    Oip3 {
+        #[arg(long)]
+        f1: Option<String>,
+
+        #[arg(long)]
+        f2: Option<String>,
+    },
+
+    /// AM Modulation Depth (%) from carrier and ±mod_freq sidebands
+    AmDepth {
+        #[arg(long)]
+        carrier: Option<String>,
+
+        /// Modulation audio frequency (e.g. 1k or 1000)
+        #[arg(long, default_value = "1k")]
+        mod_freq: String,
+    },
+
+    /// Phase Noise (dBc and dBc/Hz) at carrier + offset
+    PhaseNoise {
+        #[arg(long)]
+        carrier: Option<String>,
+
+        /// Offset frequency from carrier (e.g. 10k, 100k)
+        #[arg(long, default_value = "10k")]
+        offset: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 enum StreamAction {
-    /// Start (or update) continuous background sweep streaming on `rfwbd`
     Start {
         #[arg(long)]
         id: Option<String>,
 
-        /// Optional start frequency (uses device's current sweep if omitted)
         #[arg(long)]
         start: Option<String>,
 
-        /// Optional stop frequency (uses device's current sweep if omitted)
         #[arg(long)]
         stop: Option<String>,
 
-        /// Sweep points (0 = model default: 450 on Ultra, 290 on Basic)
         #[arg(long, default_value_t = 0)]
         points: u32,
 
-        /// Extra delay between sweeps in milliseconds (0 = back-to-back)
         #[arg(long, default_value_t = 0)]
         interval_ms: u32,
     },
 
-    /// Stop continuous background sweep streaming
     Stop {
         #[arg(long)]
         id: Option<String>,
     },
 
-    /// Query background sweep stream status and frame count
     Status {
         #[arg(long)]
         id: Option<String>,
@@ -328,43 +499,34 @@ enum StreamAction {
 
 #[derive(Debug, Subcommand)]
 enum GenAction {
-    /// Show current Signal Generator & CAL output status
     Status {
         #[arg(long)]
         id: Option<String>,
     },
 
-    /// Configure CW frequency, output level (dBm), and optional AM/FM modulation
     Config {
         #[arg(long)]
         id: Option<String>,
 
-        /// Carrier frequency (e.g. 145.5M, 10M, 433.92MHz)
         #[arg(long)]
         freq: String,
 
-        /// Output level in dBm (e.g. -30.0; range -76..-6 on Ultra)
         #[arg(long, allow_hyphen_values = true)]
         level: f32,
 
-        /// Modulation mode (`off`, `am`, `fm`)
         #[arg(long, value_enum, default_value_t = ModArg::Off)]
         r#mod: ModArg,
 
-        /// Modulation audio tone frequency in Hz (100..6000)
         #[arg(long, default_value_t = 1000)]
         mod_freq: u32,
 
-        /// AM modulation depth in % (10..100, Ultra)
         #[arg(long, default_value_t = 50)]
         am_depth: u32,
 
-        /// FM frequency deviation in Hz (e.g. 3000 for NFM, 75000 for WFM, Ultra)
         #[arg(long, default_value_t = 3000)]
         fm_dev: u32,
     },
 
-    /// Explicitly enable or disable Signal Generator RF output (`on` / `off`)
     Output {
         #[arg(long)]
         id: Option<String>,
@@ -376,8 +538,8 @@ enum GenAction {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    if let TopCommand::Monitor { topic } = cli.cmd {
-        return run_monitor(&cli.pub_url, &topic);
+    if let TopCommand::Monitor { topic, unit } = cli.cmd {
+        return run_monitor(&cli.pub_url, &topic, unit);
     }
 
     let timeout = Some(Duration::from_secs(cli.timeout_secs));
@@ -462,12 +624,16 @@ fn main() -> Result<()> {
                     for d in resp.devices {
                         let mode = OperatingMode::try_from(d.operating_mode)
                             .unwrap_or(OperatingMode::Unspecified);
+                        let u = DisplayUnit::from_proto(
+                            LevelUnit::try_from(d.active_unit).unwrap_or(LevelUnit::Dbm),
+                        );
                         println!(
-                            "{:<10} {:<14} {:<23} FW={}  mode={:?}  stream={}  rf_out={}",
+                            "{:<10} {:<14} {:<23} FW={}  unit={}  mode={:?}  stream={}  rf_out={}",
                             d.device_id,
                             d.port_path,
                             d.board_name,
                             d.firmware_version,
+                            u,
                             mode,
                             if d.stream_active { "ON" } else { "off" },
                             if d.rf_output_enabled { "ON" } else { "off" }
@@ -486,6 +652,9 @@ fn main() -> Result<()> {
                 if let Some(d) = info.device {
                     let mode = OperatingMode::try_from(d.operating_mode)
                         .unwrap_or(OperatingMode::Unspecified);
+                    let u = DisplayUnit::from_proto(
+                        LevelUnit::try_from(d.active_unit).unwrap_or(LevelUnit::Dbm),
+                    );
                     println!("Device ID   : {}", d.device_id);
                     println!("Serial Port : {}", d.port_path);
                     println!("Model       : {}", d.board_name);
@@ -501,8 +670,16 @@ fn main() -> Result<()> {
                         );
                     }
                     println!("Mode        : {:?}", mode);
-                    println!("RF Output   : {}", if d.rf_output_enabled { "ON" } else { "OFF" });
-                    println!("Streaming   : {}", if d.stream_active { "ACTIVE" } else { "idle" });
+                    println!("Active Unit : {}", u);
+                    println!("Max Markers : {}", d.max_markers);
+                    println!(
+                        "RF Output   : {}",
+                        if d.rf_output_enabled { "ON" } else { "OFF" }
+                    );
+                    println!(
+                        "Streaming   : {}",
+                        if d.stream_active { "ACTIVE" } else { "idle" }
+                    );
                     println!("SD Storage  : {}", d.supports_storage);
                     if !info.raw_info.is_empty() {
                         println!("\n--- Device Info ---\n{}", info.raw_info);
@@ -610,6 +787,39 @@ fn handle_sd(client: &RpcClient, action: SdAction) -> Result<()> {
 
 fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
     match action {
+        TinySaAction::Unit { id, unit } => {
+            let device_id = id.unwrap_or_default();
+            match unit {
+                Some(u) => {
+                    if let RpcResult::SetLevelUnit(resp) =
+                        client.call(Command::SetLevelUnit(SetLevelUnitRequest {
+                            device_id,
+                            unit: u.to_proto() as i32,
+                        }))?
+                    {
+                        let applied = DisplayUnit::from_proto(
+                            LevelUnit::try_from(resp.unit).unwrap_or(LevelUnit::Dbm),
+                        );
+                        println!(
+                            "Active level unit set to {} (TinySA `trace {}`)",
+                            applied,
+                            applied.tinysa_trace_word()
+                        );
+                    }
+                }
+                None => {
+                    if let RpcResult::GetLevelUnit(resp) =
+                        client.call(Command::GetLevelUnit(GetLevelUnitRequest { device_id }))?
+                    {
+                        let cur = DisplayUnit::from_proto(
+                            LevelUnit::try_from(resp.unit).unwrap_or(LevelUnit::Dbm),
+                        );
+                        println!("Active level unit: {}", cur);
+                    }
+                }
+            }
+        }
+
         TinySaAction::Sweep {
             id,
             start,
@@ -738,13 +948,21 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
             start,
             stop,
             points,
+            unit,
             csv,
             no_publish,
         } => {
+            let device_id = id.unwrap_or_default();
+            if unit == DisplayUnit::Raw {
+                let _ = client.call(Command::SetLevelUnit(SetLevelUnitRequest {
+                    device_id: device_id.clone(),
+                    unit: LevelUnit::Raw as i32,
+                }));
+            }
             let start_hz = parse_freq_hz(&start)?;
             let stop_hz = parse_freq_hz(&stop)?;
             if let RpcResult::Scan(resp) = client.call(Command::Scan(ScanRequest {
-                device_id: id.unwrap_or_default(),
+                device_id,
                 start_hz,
                 stop_hz,
                 points,
@@ -782,32 +1000,50 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
                     };
 
                     println!(
-                        "Scan [{}]: {} .. {} ({} pts)",
+                        "Scan [{}]: {} .. {} ({} pts, unit={})",
                         sw.device_id,
                         format_freq_hz(sw.start_hz),
                         format_freq_hz(sw.stop_hz),
-                        n
+                        n,
+                        unit
                     );
                     println!(
-                        "  Peak : {:6.2} dBm @ {}",
-                        peak_dbm,
+                        "  Peak : {:>14} @ {}",
+                        unit.format_dbm(peak_dbm as f64),
                         format_freq_hz(freq_at(peak_idx))
                     );
-                    println!("  Min  : {:6.2} dBm", min_dbm);
+                    println!("  Min  : {:>14}", unit.format_dbm(min_dbm as f64));
 
                     if let Some(csv_path) = csv {
                         let mut file = fs::File::create(&csv_path).with_context(|| {
                             format!("failed creating CSV '{}'", csv_path.display())
                         })?;
-                        writeln!(file, "frequency_hz,level_dbm")?;
+                        writeln!(file, "frequency_hz,level_{}", unit.label())?;
                         for (i, &lvl) in sw.levels_dbm.iter().enumerate() {
-                            writeln!(file, "{},{:.3}", freq_at(i), lvl)?;
+                            let val = unit.convert_from_dbm(lvl as f64);
+                            if unit.is_linear() {
+                                writeln!(file, "{},{:.6e}", freq_at(i), val)?;
+                            } else {
+                                writeln!(file, "{},{:.3}", freq_at(i), val)?;
+                            }
                         }
                         println!("  Saved CSV -> {}", csv_path.display());
                     }
                 }
             }
         }
+
+        TinySaAction::Marker { cmd } => handle_marker_cmd(client, cmd)?,
+
+        TinySaAction::Measure {
+            id,
+            start,
+            stop,
+            points,
+            rbw_khz,
+            unit,
+            kind,
+        } => handle_measure_cmd(client, id, start, stop, points, rbw_khz, unit, kind)?,
 
         TinySaAction::Stream { cmd } => match cmd {
             StreamAction::Start {
@@ -820,7 +1056,9 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
                 let (start_hz, stop_hz) = match (start, stop) {
                     (None, None) => (0, 0),
                     (Some(s), Some(e)) => (parse_freq_hz(&s)?, parse_freq_hz(&e)?),
-                    _ => bail!("provide both --start and --stop, or omit both to stream current sweep"),
+                    _ => bail!(
+                        "provide both --start and --stop, or omit both to stream current sweep"
+                    ),
                 };
                 if let RpcResult::StartStream(resp) =
                     client.call(Command::StartStream(StartStreamRequest {
@@ -957,9 +1195,7 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
                 0
             } else {
                 freq_mhz.parse::<u32>().with_context(|| {
-                    format!(
-                        "expected 'off' or MHz integer (1,2,3,4,10,15,30), got '{freq_mhz}'"
-                    )
+                    format!("expected 'off' or MHz integer (1,2,3,4,10,15,30), got '{freq_mhz}'")
                 })?
             };
             if let RpcResult::SetCalOutput(resp) =
@@ -1005,6 +1241,455 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
     Ok(())
 }
 
+fn handle_marker_cmd(client: &RpcClient, cmd: MarkerAction) -> Result<()> {
+    match cmd {
+        MarkerAction::Ls { id } => {
+            if let RpcResult::GetDeviceMarkers(resp) =
+                client.call(Command::GetDeviceMarkers(GetDeviceMarkersRequest {
+                    device_id: id.unwrap_or_default(),
+                }))?
+            {
+                let u = DisplayUnit::from_proto(
+                    LevelUnit::try_from(resp.device_unit).unwrap_or(LevelUnit::Dbm),
+                );
+                print_hw_markers(&resp.markers, u);
+            }
+        }
+
+        MarkerAction::Set {
+            id,
+            marker_id,
+            target,
+        } => {
+            let (action, frequency_hz) = if target.eq_ignore_ascii_case("on") {
+                (DeviceMarkerAction::On, 0)
+            } else if target.eq_ignore_ascii_case("off") {
+                (DeviceMarkerAction::Off, 0)
+            } else if target.eq_ignore_ascii_case("peak") {
+                (DeviceMarkerAction::Peak, 0)
+            } else {
+                (DeviceMarkerAction::SetFreq, parse_freq_hz(&target)?)
+            };
+
+            if let RpcResult::SetDeviceMarker(resp) =
+                client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                    device_id: id.unwrap_or_default(),
+                    marker_id,
+                    action: action as i32,
+                    frequency_hz,
+                    flag_enabled: false,
+                    delta_ref_id: 0,
+                }))?
+            {
+                let u = DisplayUnit::from_proto(
+                    LevelUnit::try_from(resp.device_unit).unwrap_or(LevelUnit::Dbm),
+                );
+                print_hw_markers(&resp.markers, u);
+            }
+        }
+
+        MarkerAction::Delta {
+            id,
+            marker_id,
+            reference,
+        } => {
+            let (action, delta_ref_id) = if reference.eq_ignore_ascii_case("off") {
+                (DeviceMarkerAction::DeltaOff, 0)
+            } else {
+                let ref_id: u32 = reference
+                    .parse()
+                    .with_context(|| format!("expected marker ID or 'off', got '{reference}'"))?;
+                (DeviceMarkerAction::Delta, ref_id)
+            };
+
+            if let RpcResult::SetDeviceMarker(resp) =
+                client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                    device_id: id.unwrap_or_default(),
+                    marker_id,
+                    action: action as i32,
+                    frequency_hz: 0,
+                    flag_enabled: false,
+                    delta_ref_id,
+                }))?
+            {
+                let u = DisplayUnit::from_proto(
+                    LevelUnit::try_from(resp.device_unit).unwrap_or(LevelUnit::Dbm),
+                );
+                print_hw_markers(&resp.markers, u);
+            }
+        }
+
+        MarkerAction::Tracking {
+            id,
+            marker_id,
+            state,
+        } => {
+            if let RpcResult::SetDeviceMarker(resp) =
+                client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                    device_id: id.unwrap_or_default(),
+                    marker_id,
+                    action: DeviceMarkerAction::Tracking as i32,
+                    frequency_hz: 0,
+                    flag_enabled: matches!(state, OnOff::On),
+                    delta_ref_id: 0,
+                }))?
+            {
+                let u = DisplayUnit::from_proto(
+                    LevelUnit::try_from(resp.device_unit).unwrap_or(LevelUnit::Dbm),
+                );
+                print_hw_markers(&resp.markers, u);
+            }
+        }
+
+        MarkerAction::Noise {
+            id,
+            marker_id,
+            state,
+        } => {
+            if let RpcResult::SetDeviceMarker(resp) =
+                client.call(Command::SetDeviceMarker(SetDeviceMarkerRequest {
+                    device_id: id.unwrap_or_default(),
+                    marker_id,
+                    action: DeviceMarkerAction::Noise as i32,
+                    frequency_hz: 0,
+                    flag_enabled: matches!(state, OnOff::On),
+                    delta_ref_id: 0,
+                }))?
+            {
+                let u = DisplayUnit::from_proto(
+                    LevelUnit::try_from(resp.device_unit).unwrap_or(LevelUnit::Dbm),
+                );
+                print_hw_markers(&resp.markers, u);
+            }
+        }
+
+        MarkerAction::Clear { id } => {
+            client.call(Command::ClearDeviceMarkers(ClearDeviceMarkersRequest {
+                device_id: id.unwrap_or_default(),
+            }))?;
+            println!("All device markers turned off.");
+        }
+    }
+    Ok(())
+}
+
+fn print_hw_markers(markers: &[rfwb_proto::v1::DeviceMarkerEntry], device_unit: DisplayUnit) {
+    if markers.is_empty() {
+        println!("No active hardware markers on device.");
+        return;
+    }
+    println!(
+        "{:<8} {:<8} {:<18} {:>16}",
+        "MARKER", "INDEX", "FREQUENCY", "VALUE"
+    );
+    println!("{}", "-".repeat(54));
+    for m in markers {
+        // `value_in_device_unit` is already converted by TinySA firmware into `device_unit`;
+        // convert back to dBm so we can display all SI prefixes uniformly!
+        let dbm = device_unit.convert_to_dbm(m.value_in_device_unit as f64);
+        println!(
+            "M{:<7} {:<8} {:<18} {:>16}",
+            m.marker_id,
+            m.point_index,
+            format_freq_hz(m.frequency_hz),
+            device_unit.format_dbm(dbm)
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_measure_cmd(
+    client: &RpcClient,
+    id: Option<String>,
+    start: Option<String>,
+    stop: Option<String>,
+    points: u32,
+    rbw_khz: f64,
+    unit: DisplayUnit,
+    kind: MeasureAction,
+) -> Result<()> {
+    let device_id = id.unwrap_or_default();
+    if unit == DisplayUnit::Raw {
+        let _ = client.call(Command::SetLevelUnit(SetLevelUnitRequest {
+            device_id: device_id.clone(),
+            unit: LevelUnit::Raw as i32,
+        }));
+    }
+
+    let (start_hz, stop_hz) = match (start, stop) {
+        (Some(s), Some(e)) => (parse_freq_hz(&s)?, parse_freq_hz(&e)?),
+        (None, None) => {
+            if let RpcResult::GetSweep(resp) = client.call(Command::GetSweep(GetSweepRequest {
+                device_id: device_id.clone(),
+            }))? {
+                let sw = resp.sweep.context("empty sweep response")?;
+                (sw.start_hz, sw.stop_hz)
+            } else {
+                bail!("failed reading current sweep boundaries");
+            }
+        }
+        _ => bail!("specify both --start and --stop, or omit both to use current device sweep"),
+    };
+
+    let RpcResult::Scan(scan_resp) = client.call(Command::Scan(ScanRequest {
+        device_id,
+        start_hz,
+        stop_hz,
+        points,
+        publish_stream: true,
+    }))?
+    else {
+        bail!("unexpected scan response");
+    };
+    let sw = scan_resp.sweep.context("missing sweep payload")?;
+    let rbw_hz = rbw_khz * 1000.0;
+
+    match kind {
+        MeasureAction::Peaks {
+            count,
+            prominence_db,
+        } => {
+            let peaks = find_top_peaks(
+                sw.start_hz,
+                sw.stop_hz,
+                &sw.levels_dbm,
+                count,
+                (sw.levels_dbm.len() / 50).max(3),
+                prominence_db,
+            );
+            let p1 = peaks.first().map(|p| p.level_dbm).unwrap_or(0.0);
+            println!(
+                "Top {} Peak(s) across {} .. {} (unit={}):",
+                peaks.len(),
+                format_freq_hz(sw.start_hz),
+                format_freq_hz(sw.stop_hz),
+                unit
+            );
+            for (idx, p) in peaks.iter().enumerate() {
+                println!(
+                    "  M{:<2} {:<18} {:>16}   ({:+.2} dBc)",
+                    idx + 1,
+                    format_freq_hz(p.frequency_hz),
+                    unit.format_dbm(p.level_dbm),
+                    p.level_dbm - p1
+                );
+            }
+        }
+
+        MeasureAction::Harmonics {
+            fundamental,
+            orders,
+        } => {
+            let f_hint = fundamental.as_deref().map(parse_freq_hz).transpose()?;
+            let rep = measure_harmonics_thd(
+                sw.start_hz,
+                sw.stop_hz,
+                &sw.levels_dbm,
+                f_hint,
+                orders,
+            )
+            .context("could not evaluate harmonics on sweep")?;
+
+            println!(
+                "Harmonics & THD (Fundamental: {} @ {}, THD: {:.3}%):",
+                format_freq_hz(rep.fundamental_hz),
+                unit.format_dbm(rep.fundamental_dbm),
+                rep.thd_percent
+            );
+            for h in &rep.harmonics {
+                println!(
+                    "  H{:<2} {:<18} {:>16}   {:+.2} dBc",
+                    h.order,
+                    format_freq_hz(h.frequency_hz),
+                    unit.format_dbm(h.level_dbm),
+                    h.dbc
+                );
+            }
+            if let Some(worst) = rep.worst_harmonic_dbc {
+                println!("  Worst harmonic suppression: {:.2} dBc", worst);
+            }
+        }
+
+        MeasureAction::ChannelPower { center, width } => {
+            let c_hz = center.as_deref().map(parse_freq_hz).transpose()?;
+            let w_hz = width.as_deref().map(parse_freq_hz).transpose()?;
+            let rep = measure_channel_power(
+                sw.start_hz,
+                sw.stop_hz,
+                &sw.levels_dbm,
+                c_hz,
+                w_hz,
+                rbw_hz,
+            )
+            .context("could not evaluate channel power")?;
+
+            println!(
+                "Channel Power & ACPR (Center: {}, Width: {}):",
+                format_freq_hz(rep.center_hz),
+                format_freq_hz(rep.channel_width_hz)
+            );
+            println!(
+                "  Main Channel   : {:>16}  ({:.1}% of 3-ch power)",
+                unit.format_dbm(rep.main_power_dbm),
+                rep.main_share_percent
+            );
+            println!(
+                "  Lower Adjacent : {:>16}  (ACPR: {:+.2} dBc)",
+                unit.format_dbm(rep.lower_adj_dbm),
+                rep.lower_acpr_dbc
+            );
+            println!(
+                "  Upper Adjacent : {:>16}  (ACPR: {:+.2} dBc)",
+                unit.format_dbm(rep.upper_adj_dbm),
+                rep.upper_acpr_dbc
+            );
+        }
+
+        MeasureAction::Obw { percent } => {
+            let rep = measure_occupied_bw(
+                sw.start_hz,
+                sw.stop_hz,
+                &sw.levels_dbm,
+                percent,
+                rbw_hz,
+            )
+            .context("could not compute Occupied Bandwidth")?;
+
+            println!("Occupied Bandwidth ({:.2}% power):", rep.power_percent);
+            println!("  OBW         : {}", format_freq_hz(rep.obw_hz));
+            println!("  Center      : {}", format_freq_hz(rep.center_hz));
+            println!(
+                "  Band Edges  : {} .. {}",
+                format_freq_hz(rep.low_hz),
+                format_freq_hz(rep.high_hz)
+            );
+            println!(
+                "  Total Power : {}",
+                unit.format_dbm(rep.total_power_dbm)
+            );
+        }
+
+        MeasureAction::Bandwidth { drop_db } => {
+            let rep =
+                measure_ndb_bandwidth(sw.start_hz, sw.stop_hz, &sw.levels_dbm, drop_db)
+                    .context("could not compute -N dB bandwidth")?;
+
+            println!("-{:.1} dB Bandwidth & Q-Factor:", rep.drop_db);
+            println!(
+                "  Peak   : {} @ {}",
+                unit.format_dbm(rep.peak_dbm),
+                format_freq_hz(rep.peak_freq_hz)
+            );
+            println!("  Width  : {}", format_freq_hz(rep.bandwidth_hz));
+            println!("  Center : {}", format_freq_hz(rep.center_hz));
+            println!(
+                "  Edges  : {} .. {}",
+                format_freq_hz(rep.low_hz),
+                format_freq_hz(rep.high_hz)
+            );
+            println!("  Q      : {:.2}", rep.q_factor);
+        }
+
+        MeasureAction::Snr => {
+            let rep = measure_snr(sw.start_hz, sw.stop_hz, &sw.levels_dbm, rbw_hz)
+                .context("could not compute SNR")?;
+            println!("Signal-to-Noise Ratio:");
+            println!(
+                "  Carrier Peak : {} @ {}",
+                unit.format_dbm(rep.peak_dbm),
+                format_freq_hz(rep.peak_freq_hz)
+            );
+            println!("  Noise Floor  : {}", unit.format_dbm(rep.noise_floor_dbm));
+            println!("  SNR          : {:.2} dB", rep.snr_db);
+            if let Some(nd) = rep.noise_density_dbm_hz {
+                println!("  Noise Density: {:.2} dBm/Hz", nd);
+            }
+        }
+
+        MeasureAction::Oip3 { f1, f2 } => {
+            let h1 = f1.as_deref().map(parse_freq_hz).transpose()?;
+            let h2 = f2.as_deref().map(parse_freq_hz).transpose()?;
+            let rep = measure_oip3(sw.start_hz, sw.stop_hz, &sw.levels_dbm, h1, h2)
+                .context("could not locate two tones and IM3 products within sweep span")?;
+
+            println!("Two-Tone OIP3 / IMD3:");
+            println!(
+                "  Tone 1     : {} @ {}",
+                unit.format_dbm(rep.p1_dbm),
+                format_freq_hz(rep.f1_hz)
+            );
+            println!(
+                "  Tone 2     : {} @ {}",
+                unit.format_dbm(rep.p2_dbm),
+                format_freq_hz(rep.f2_hz)
+            );
+            println!(
+                "  IM3 Lower  : {} @ {} ({:+.2} dBc)  => OIP3 Low  = {:+.2} dBm",
+                unit.format_dbm(rep.im3_low_dbm),
+                format_freq_hz(rep.im3_low_hz),
+                rep.im3_low_dbc,
+                rep.oip3_low_dbm
+            );
+            println!(
+                "  IM3 Upper  : {} @ {} ({:+.2} dBc)  => OIP3 High = {:+.2} dBm",
+                unit.format_dbm(rep.im3_high_dbm),
+                format_freq_hz(rep.im3_high_hz),
+                rep.im3_high_dbc,
+                rep.oip3_high_dbm
+            );
+        }
+
+        MeasureAction::AmDepth { carrier, mod_freq } => {
+            let c_hz = carrier.as_deref().map(parse_freq_hz).transpose()?;
+            let m_hz = parse_freq_hz(&mod_freq)?;
+            let rep = measure_am_depth(sw.start_hz, sw.stop_hz, &sw.levels_dbm, c_hz, m_hz)
+                .context("carrier ± mod_freq sidebands do not fit inside sweep span")?;
+
+            println!("AM Modulation Depth:");
+            println!(
+                "  Carrier    : {} @ {}",
+                unit.format_dbm(rep.carrier_dbm),
+                format_freq_hz(rep.carrier_hz)
+            );
+            println!(
+                "  LSB / USB  : {} / {}",
+                unit.format_dbm(rep.lsb_dbm),
+                unit.format_dbm(rep.usb_dbm)
+            );
+            println!("  Sidebands  : {:+.2} dBc (avg)", rep.avg_sideband_dbc);
+            println!("  AM Depth   : {:.1}%", rep.depth_percent);
+        }
+
+        MeasureAction::PhaseNoise { carrier, offset } => {
+            let c_hz = carrier.as_deref().map(parse_freq_hz).transpose()?;
+            let off_hz = parse_freq_hz(&offset)? as i64;
+            let rep =
+                measure_phase_noise(sw.start_hz, sw.stop_hz, &sw.levels_dbm, c_hz, off_hz, rbw_hz)
+                    .context("carrier + offset falls outside sweep span")?;
+
+            println!("Phase Noise @ +{} offset:", format_freq_hz(off_hz as u64));
+            println!(
+                "  Carrier      : {} @ {}",
+                unit.format_dbm(rep.carrier_dbm),
+                format_freq_hz(rep.carrier_hz)
+            );
+            println!(
+                "  Offset Level : {} @ {} ({:+.2} dBc)",
+                unit.format_dbm(rep.offset_level_dbm),
+                format_freq_hz(rep.measure_freq_hz),
+                rep.dbc
+            );
+            if let Some(pn) = rep.dbc_per_hz {
+                println!("  Phase Noise  : {:.2} dBc/Hz", pn);
+            } else {
+                println!("  (Pass --rbw-khz <khz> to compute normalized dBc/Hz)");
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn print_siggen_status(st: &SignalGenStatus) {
     let mode = OperatingMode::try_from(st.mode).unwrap_or(OperatingMode::Unspecified);
     let m = ModulationType::try_from(st.modulation).unwrap_or(ModulationType::Unspecified);
@@ -1026,7 +1711,7 @@ fn print_siggen_status(st: &SignalGenStatus) {
     );
 }
 
-fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
+fn run_monitor(pub_url: &str, topic_prefix: &str, unit: DisplayUnit) -> Result<()> {
     let sub = EventSubscriber::connect(pub_url, topic_prefix, Some(Duration::from_millis(250)))
         .with_context(|| format!("failed subscribing to NNG PUB endpoint {pub_url}"))?;
 
@@ -1037,7 +1722,9 @@ fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
     })
     .context("failed installing Ctrl-C handler")?;
 
-    println!("Subscribed to {pub_url} (prefix='{topic_prefix}'). Press Ctrl-C to exit.");
+    println!(
+        "Subscribed to {pub_url} (prefix='{topic_prefix}', unit={unit}). Press Ctrl-C to exit."
+    );
 
     while !stop.load(Ordering::Relaxed) {
         if let Some((topic, ev)) = sub.recv()? {
@@ -1048,19 +1735,25 @@ fn run_monitor(pub_url: &str, topic_prefix: &str) -> Result<()> {
                         .iter()
                         .copied()
                         .fold(f32::NEG_INFINITY, f32::max);
+                    let u = if sw.is_raw { DisplayUnit::Raw } else { unit };
                     println!(
-                        "[{topic} #{}] sweep {}..{} ({} pts, peak={peak:.2} dBm)",
+                        "[{topic} #{}] sweep {}..{} ({} pts, peak={})",
                         sw.sequence,
                         format_freq_hz(sw.start_hz),
                         format_freq_hz(sw.stop_hz),
-                        sw.levels_dbm.len()
+                        sw.levels_dbm.len(),
+                        u.format_dbm(peak as f64)
                     );
                 }
                 Some(stream_event::Payload::DeviceState(st)) => {
+                    let u = DisplayUnit::from_proto(
+                        LevelUnit::try_from(st.active_unit).unwrap_or(LevelUnit::Dbm),
+                    );
                     println!(
-                        "[{topic}] connected={} stream={} rf_out={} ui_resumed={} msg='{}'",
+                        "[{topic}] connected={} stream={} unit={} rf_out={} ui_resumed={} msg='{}'",
                         st.connected,
                         st.stream_active,
+                        u,
                         st.rf_output_enabled,
                         st.ui_resumed,
                         st.message

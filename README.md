@@ -81,7 +81,11 @@ cargo run -p rfwbd -- --rpc-url tcp://0.0.0.0:5555 --pub-url tcp://0.0.0.0:5556 
 cargo run -p rfwb-gui
 ```
 Dashboard tabs:
-- **Spectrum & Waterfall**: Live NNG `PUB/SUB` trace plotting (`egui_plot`), Max/Min Hold, EMA smoothing, Peak Marker, scrolling color waterfall spectrogram, Amateur Radio band presets (`160m`–`2.4G`), LNA/Attenuator/RBW front-end controls, and CSV trace export.
+- **Spectrum & Waterfall**:
+  - **Level Units**: Instant switching across **`dBm`**, **`dBmV`**, **`dBµV`**, **`Vrms`**, **`Vpp`**, **`Watt`**, and **`RAW`** (synchronized to the TinySA's `trace <unit>` setting, including hardware uncalibrated `RAW` detector mode and auto-scaled SI Y-axis labels).
+  - **Multiple Markers (`M1`–`M8`)**: Independent `Normal`, `Peak Track`, and `Min Track` markers across `Live` / `Max Hold` / `Min Hold` / `EMA Avg` traces, `Δ` delta reference markers (`ΔHz` & `dBc`), 1 Hz noise density (`dBm/Hz`), double-click-on-plot placement, 1-click **Top 4 / Top 8 Peaks** auto-placement, and **Push to LCD** hardware marker sync.
+  - **Automated RF Measurements**: Real-time **Harmonics & THD (%)**, **Channel Power & ACPR (dBc)**, **Occupied Bandwidth (99% OBW)**, **-N dB Passband Width & Loaded Q**, **SNR & Noise Floor**, **Two-Tone OIP3 / IMD3**, **AM Modulation Depth (%)**, and **Phase Noise (dBc/Hz)** with visual plot overlays.
+  - **Waterfall & Controls**: Scrolling color spectrogram, Amateur Radio band presets (`160m`–`2.4G`), LNA/Attenuator/RBW front-end controls, and unit-aware CSV export.
 - **Signal Generator & CAL**: Mode switcher, carrier frequency step buttons, output level (`-76` to `-6 dBm`), CW/AM/FM modulation, two-step **Arm RF Output** safety interlock + global **SHUT OFF RF OUTPUT** banner, and CAL port reference output (`1`–`30 MHz`).
 - **MicroSD Storage**: Browse files on the TinySA Ultra SD card, preview 16-bit `.bmp` screenshots and `.csv` sweeps directly inside the GUI, download to PC, or delete with confirmation.
 - **Screen Mirror & Console**: Capture the `480×320` TinySA LCD screen to BMP and run interactive `ch> ` commands.
@@ -91,6 +95,19 @@ Dashboard tabs:
 # Device discovery & health
 cargo run -p rfwb-cli -- ports
 cargo run -p rfwb-cli -- info
+
+# Display & hardware level units (dBm, dBmV, dBmuV, Vrms, Vpp, Watt, RAW)
+cargo run -p rfwb-cli -- tinysa unit dBmuV
+cargo run -p rfwb-cli -- tinysa scan --start 144M --stop 148M --unit Vrms
+
+# Hardware markers (M1..M8 on Ultra) & automated RF measurements
+cargo run -p rfwb-cli -- tinysa marker set 1 peak
+cargo run -p rfwb-cli -- tinysa marker set 2 145.5M
+cargo run -p rfwb-cli -- tinysa marker delta 2 1
+cargo run -p rfwb-cli -- tinysa marker ls
+cargo run -p rfwb-cli -- tinysa measure --start 10M --stop 100M --unit dBm harmonics --orders 5
+cargo run -p rfwb-cli -- tinysa measure --start 145.4M --stop 145.6M --unit dBmuV obw --percent 99
+cargo run -p rfwb-cli -- tinysa measure --start 14M --stop 14.35M --unit Vrms peaks --count 6
 
 # Continuous background sweep streaming + live monitor
 cargo run -p rfwb-cli -- tinysa stream start --start 144M --stop 148M --points 450
