@@ -1,0 +1,9 @@
+[package]
+name = "driver-nanovna"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rfwb-serial.workspace = true
+thiserror.workspace = true

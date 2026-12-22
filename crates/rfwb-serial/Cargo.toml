@@ -1,0 +1,10 @@
+[package]
+name = "rfwb-serial"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serialport.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

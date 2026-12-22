@@ -1,0 +1,16 @@
+[package]
+name = "rfwb-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "rfwb"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+ctrlc.workspace = true
+rfwb-bus.workspace = true
+rfwb-proto.workspace = true

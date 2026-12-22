@@ -1,0 +1,37 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/rfwb-proto",
+    "crates/rfwb-bus",
+    "crates/rfwb-serial",
+    "crates/driver-tinysa",
+    "crates/driver-nanovna",
+    "apps/rfwbd",
+    "apps/rfwb-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+authors = ["RF Workbench Contributors"]
+
+[workspace.dependencies]
+rfwb-proto = { path = "crates/rfwb-proto" }
+rfwb-bus = { path = "crates/rfwb-bus" }
+rfwb-serial = { path = "crates/rfwb-serial" }
+driver-tinysa = { path = "crates/driver-tinysa" }
+driver-nanovna = { path = "crates/driver-nanovna" }
+
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+ctrlc = "3"
+nng = "1.0"
+prost = "0.13"
+prost-build = "0.13"
+protox = "0.7"
+serialport = "4"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -1,0 +1,372 @@
+syntax = "proto3";
+
+package rfwb.v1;
+
+// ============================================================================
+// Wire Envelope Notes (Thin Header + Protobuf over NNG)
+// ============================================================================
+// 1. REQ/REP (Control & Storage RPC):
+//    [ 'R' (0x52) | 'F' (0x46) | version (0x01) | flags (0x00) | Protobuf RpcRequest/RpcResponse ]
+//
+// 2. PUB/SUB (Live Telemetry & Events):
+//    [ ASCII topic | 0x00 | 'R' (0x52) | 'F' (0x46) | version (0x01) | flags (0x00) | Protobuf StreamEvent ]
+//    Example topics:
+//      - "rfwb.tinysa.<device_id>.sweep"
+//      - "rfwb.device.<device_id>.state"
+// ============================================================================
+
+enum InstrumentKind {
+  INSTRUMENT_KIND_UNSPECIFIED = 0;
+  INSTRUMENT_KIND_TINYSA = 1;
+  INSTRUMENT_KIND_NANOVNA = 2;
+}
+
+enum TinySaModel {
+  TINY_SA_MODEL_UNSPECIFIED = 0;
+  TINY_SA_MODEL_BASIC = 1;      // ZS304 (2.8", 290 pts)
+  TINY_SA_MODEL_ULTRA = 2;      // ZS405 / ZS406 / ZS407 (4.0", 450 pts, SD card)
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_ARGUMENT = 1;
+  ERROR_CODE_NOT_FOUND = 2;
+  ERROR_CODE_ALREADY_CONNECTED = 3;
+  ERROR_CODE_IO = 4;
+  ERROR_CODE_DEVICE_ERROR = 5;
+  ERROR_CODE_UNSUPPORTED = 6;
+  ERROR_CODE_INTERNAL = 7;
+}
+
+message RpcError {
+  ErrorCode code = 1;
+  string message = 2;
+}
+
+// ============================================================================
+// Discovery & Session Lifecycle
+// ============================================================================
+
+message PortDescriptor {
+  string port_path = 1;
+  uint32 usb_vid = 2;
+  uint32 usb_pid = 3;
+  string serial_number = 4;
+  string manufacturer = 5;
+  string product = 6;
+  InstrumentKind kind_hint = 7;
+}
+
+message DeviceSummary {
+  string device_id = 1;
+  string port_path = 2;
+  InstrumentKind kind = 3;
+  TinySaModel tinysa_model = 4;
+  string board_name = 5;
+  string firmware_version = 6;
+  string hardware_version = 7;
+  bool supports_storage = 8;
+}
+
+message ListPortsRequest {
+  // If true, include all serial ports on the host, not only known RF VID/PIDs.
+  bool include_unknown = 1;
+}
+
+message ListPortsResponse {
+  repeated PortDescriptor ports = 1;
+}
+
+message ConnectDeviceRequest {
+  // Optional logical ID (e.g., "ultra0"). Auto-generated if empty.
+  string device_id = 1;
+  // Serial device path (e.g., "/dev/ttyACM0"). If empty, connects first discovered RF device.
+  string port_path = 2;
+  // Optional explicit driver selection; auto-probed if UNSPECIFIED.
+  InstrumentKind kind = 3;
+}
+
+message ConnectDeviceResponse {
+  DeviceSummary device = 1;
+}
+
+message DisconnectDeviceRequest {
+  string device_id = 1;
+}
+
+message DisconnectDeviceResponse {
+  string device_id = 1;
+}
+
+message ListDevicesRequest {}
+
+message ListDevicesResponse {
+  repeated DeviceSummary devices = 1;
+}
+
+message GetDeviceInfoRequest {
+  // Uses the sole connected device if empty.
+  string device_id = 1;
+}
+
+message GetDeviceInfoResponse {
+  DeviceSummary device = 1;
+  string raw_version = 2;
+  string raw_info = 3;
+  uint32 battery_mv = 4;
+}
+
+// ============================================================================
+// Raw Console Escape Hatch
+// ============================================================================
+
+message RawCommandRequest {
+  string device_id = 1;
+  string command = 2;
+}
+
+message RawCommandResponse {
+  string output = 1;
+  bool ui_resumed = 2;
+}
+
+// ============================================================================
+// Internal Storage (SD Card: TinySA Ultra / NanoVNA-H4)
+// ============================================================================
+
+message StorageFileEntry {
+  string name = 1;
+  uint64 size_bytes = 2;
+}
+
+message StorageListRequest {
+  string device_id = 1;
+  // Optional glob pattern such as "*.bmp" or "*.csv". Defaults to "*.*".
+  string pattern = 2;
+}
+
+message StorageListResponse {
+  repeated StorageFileEntry files = 1;
+}
+
+message StorageReadRequest {
+  string device_id = 1;
+  string filename = 2;
+}
+
+message StorageReadResponse {
+  string filename = 1;
+  bytes data = 2;
+}
+
+message StorageDeleteRequest {
+  string device_id = 1;
+  string filename = 2;
+}
+
+message StorageDeleteResponse {
+  bool deleted = 1;
+  string raw_reply = 2;
+}
+
+// ============================================================================
+// TinySA Control & Measurement
+// ============================================================================
+
+message SweepConfig {
+  uint64 start_hz = 1;
+  uint64 stop_hz = 2;
+  uint32 points = 3;
+}
+
+message GetSweepRequest {
+  string device_id = 1;
+}
+
+message GetSweepResponse {
+  SweepConfig sweep = 1;
+}
+
+message SetSweepRequest {
+  string device_id = 1;
+  uint64 start_hz = 2;
+  uint64 stop_hz = 3;
+  // 0 keeps the current point count.
+  uint32 points = 4;
+}
+
+message SetSweepResponse {
+  SweepConfig sweep = 1;
+}
+
+message SetAttenuationRequest {
+  string device_id = 1;
+  bool auto_mode = 2;
+  // 0..31 dB when auto_mode is false.
+  uint32 attenuation_db = 3;
+}
+
+message SetAttenuationResponse {}
+
+message SetLnaRequest {
+  string device_id = 1;
+  bool enabled = 2;
+}
+
+message SetLnaResponse {}
+
+message SetRbwRequest {
+  string device_id = 1;
+  bool auto_mode = 2;
+  // Target RBW in kHz (or fractional kHz via Hz if needed; TinySA shell takes kHz e.g. 3..850 or 0.2).
+  float rbw_khz = 3;
+}
+
+message SetRbwResponse {}
+
+message SetPausedRequest {
+  string device_id = 1;
+  bool paused = 2;
+}
+
+message SetPausedResponse {}
+
+message SetRemoteUiRequest {
+  string device_id = 1;
+  // True = `ui on` (enable device LCD drawing); False = `ui off` (fast remote-only mode).
+  bool ui_enabled = 2;
+  // Optional banner line shown on TinySA Ultra screen while `ui off`.
+  string banner_text = 3;
+}
+
+message SetRemoteUiResponse {}
+
+message ScanRequest {
+  string device_id = 1;
+  uint64 start_hz = 2;
+  uint64 stop_hz = 3;
+  uint32 points = 4;
+  // Also broadcast the acquired SweepFrame on the NNG PUB socket.
+  bool publish_stream = 5;
+}
+
+message ScanResponse {
+  SweepFrame sweep = 1;
+}
+
+enum PixelFormat {
+  PIXEL_FORMAT_UNSPECIFIED = 0;
+  PIXEL_FORMAT_RGB888 = 1;
+  PIXEL_FORMAT_RGB565_BE = 2;
+}
+
+message CaptureScreenRequest {
+  string device_id = 1;
+}
+
+message CaptureScreenResponse {
+  uint32 width = 1;
+  uint32 height = 2;
+  PixelFormat pixel_format = 3;
+  bytes pixels = 4;
+}
+
+// ============================================================================
+// Top-Level RPC Messages (REQ / REP)
+// ============================================================================
+
+message PingRequest {}
+
+message PingResponse {
+  string daemon_version = 1;
+  uint32 connected_devices = 2;
+}
+
+message RpcRequest {
+  uint64 request_id = 1;
+
+  oneof command {
+    PingRequest ping = 10;
+    ListPortsRequest list_ports = 11;
+    ConnectDeviceRequest connect_device = 12;
+    DisconnectDeviceRequest disconnect_device = 13;
+    ListDevicesRequest list_devices = 14;
+    GetDeviceInfoRequest get_device_info = 15;
+    RawCommandRequest raw_command = 16;
+
+    // Internal storage (SD card)
+    StorageListRequest storage_list = 30;
+    StorageReadRequest storage_read = 31;
+    StorageDeleteRequest storage_delete = 32;
+
+    // TinySA controls & acquisition
+    GetSweepRequest get_sweep = 50;
+    SetSweepRequest set_sweep = 51;
+    SetAttenuationRequest set_attenuation = 52;
+    SetLnaRequest set_lna = 53;
+    SetRbwRequest set_rbw = 54;
+    SetPausedRequest set_paused = 55;
+    SetRemoteUiRequest set_remote_ui = 56;
+    ScanRequest scan = 57;
+    CaptureScreenRequest capture_screen = 58;
+  }
+}
+
+message RpcResponse {
+  uint64 request_id = 1;
+
+  oneof result {
+    RpcError error = 2;
+
+    PingResponse ping = 10;
+    ListPortsResponse list_ports = 11;
+    ConnectDeviceResponse connect_device = 12;
+    DisconnectDeviceResponse disconnect_device = 13;
+    ListDevicesResponse list_devices = 14;
+    GetDeviceInfoResponse get_device_info = 15;
+    RawCommandResponse raw_command = 16;
+
+    StorageListResponse storage_list = 30;
+    StorageReadResponse storage_read = 31;
+    StorageDeleteResponse storage_delete = 32;
+
+    GetSweepResponse get_sweep = 50;
+    SetSweepResponse set_sweep = 51;
+    SetAttenuationResponse set_attenuation = 52;
+    SetLnaResponse set_lna = 53;
+    SetRbwResponse set_rbw = 54;
+    SetPausedResponse set_paused = 55;
+    SetRemoteUiResponse set_remote_ui = 56;
+    ScanResponse scan = 57;
+    CaptureScreenResponse capture_screen = 58;
+  }
+}
+
+// ============================================================================
+// PUB / SUB Telemetry & Event Stream
+// ============================================================================
+
+message SweepFrame {
+  string device_id = 1;
+  uint64 timestamp_unix_ms = 2;
+  uint64 start_hz = 3;
+  uint64 stop_hz = 4;
+  repeated float levels_dbm = 5;
+}
+
+message DeviceStateEvent {
+  string device_id = 1;
+  bool connected = 2;
+  bool ui_resumed = 3;
+  string message = 4;
+}
+
+message StreamEvent {
+  uint64 timestamp_unix_ms = 1;
+  string device_id = 2;
+
+  oneof payload {
+    SweepFrame sweep = 10;
+    DeviceStateEvent device_state = 11;
+  }
+}
