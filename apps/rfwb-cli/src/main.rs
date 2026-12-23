@@ -11,6 +11,7 @@ use rfwb_bus::{EventSubscriber, RpcClient};
 use rfwb_proto::analysis::{
     find_top_peaks, measure_am_depth, measure_channel_power, measure_harmonics_thd,
     measure_ndb_bandwidth, measure_occupied_bw, measure_oip3, measure_phase_noise, measure_snr,
+    rf_peak_and_floor,
 };
 use rfwb_proto::bmp::encode_rgb888_to_bmp;
 use rfwb_proto::freq::{format_freq_hz, parse_freq_hz};
@@ -1022,19 +1023,9 @@ fn handle_tinysa(client: &RpcClient, action: TinySaAction) -> Result<()> {
                         return Ok(());
                     }
 
-                    let mut peak_idx = 0usize;
-                    let mut peak_dbm = f32::NEG_INFINITY;
-                    let mut min_dbm = f32::INFINITY;
-
-                    for (i, &lvl) in sw.levels_dbm.iter().enumerate() {
-                        if lvl > peak_dbm {
-                            peak_dbm = lvl;
-                            peak_idx = i;
-                        }
-                        if lvl < min_dbm {
-                            min_dbm = lvl;
-                        }
-                    }
+                    let (peak_idx, peak_dbm, min_dbm) =
+                        rf_peak_and_floor(sw.start_hz, sw.stop_hz, &sw.levels_dbm)
+                            .unwrap_or((0, f32::NEG_INFINITY, f32::INFINITY));
 
                     let freq_at = |i: usize| -> u64 {
                         if n <= 1 {
@@ -1777,11 +1768,9 @@ fn run_monitor(pub_url: &str, topic_prefix: &str, unit: DisplayUnit) -> Result<(
         if let Some((topic, ev)) = sub.recv()? {
             match ev.payload {
                 Some(stream_event::Payload::Sweep(sw)) => {
-                    let peak = sw
-                        .levels_dbm
-                        .iter()
-                        .copied()
-                        .fold(f32::NEG_INFINITY, f32::max);
+                    let peak = rf_peak_and_floor(sw.start_hz, sw.stop_hz, &sw.levels_dbm)
+                        .map(|(_, p, _)| p)
+                        .unwrap_or(f32::NEG_INFINITY);
                     let u = if sw.is_raw { DisplayUnit::Raw } else { unit };
                     println!(
                         "[{topic} #{}] sweep {}..{} ({} pts, peak={})",

@@ -102,6 +102,47 @@ impl<'a> TraceSet<'a> {
     }
 }
 
+/// Minimum specified RF operating frequency on TinySA / TinySA Ultra (`100 kHz`).
+/// Bins below `100 kHz` on wide sweeps starting at `0 Hz` contain the 0 Hz LO feedthrough spike.
+pub const MIN_SPEC_FREQ_HZ: u64 = 100_000;
+
+/// Return the first bin index at or above `100 kHz` when a sweep starts below `100 kHz` and extends above it.
+/// Returns `0` if the entire sweep is deliberately zoomed inside `< 100 kHz`.
+pub fn first_valid_rf_bin(start_hz: u64, stop_hz: u64, len: usize) -> usize {
+    if len <= 1 || start_hz >= MIN_SPEC_FREQ_HZ || stop_hz <= MIN_SPEC_FREQ_HZ || stop_hz <= start_hz
+    {
+        return 0;
+    }
+    let num = (MIN_SPEC_FREQ_HZ - start_hz) as f64 * ((len - 1) as f64);
+    let den = (stop_hz - start_hz) as f64;
+    (num / den).ceil().clamp(1.0, (len - 1) as f64) as usize
+}
+
+/// Find `(peak_bin_index, peak_dbm, min_dbm)` while ignoring `< 100 kHz` 0 Hz LO feedthrough bins.
+pub fn rf_peak_and_floor(
+    start_hz: u64,
+    stop_hz: u64,
+    levels_dbm: &[f32],
+) -> Option<(usize, f32, f32)> {
+    if levels_dbm.is_empty() {
+        return None;
+    }
+    let first = first_valid_rf_bin(start_hz, stop_hz, levels_dbm.len());
+    let mut peak_idx = first;
+    let mut peak_dbm = f32::NEG_INFINITY;
+    let mut min_dbm = f32::INFINITY;
+    for (i, &v) in levels_dbm.iter().enumerate().skip(first) {
+        if v > peak_dbm {
+            peak_dbm = v;
+            peak_idx = i;
+        }
+        if v < min_dbm {
+            min_dbm = v;
+        }
+    }
+    Some((peak_idx, peak_dbm, min_dbm))
+}
+
 pub fn bin_to_freq_hz(start_hz: u64, stop_hz: u64, len: usize, idx: usize) -> u64 {
     if len <= 1 || stop_hz <= start_hz {
         start_hz
@@ -145,12 +186,13 @@ pub fn evaluate_markers(configs: &[MarkerConfig], traces: &TraceSet<'_>) -> Vec<
         if data.is_empty() {
             continue;
         }
+        let first_rf = first_valid_rf_bin(traces.start_hz, traces.stop_hz, data.len());
         let bin = match cfg.mode {
             MarkerMode::Normal => {
                 freq_to_nearest_bin(traces.start_hz, traces.stop_hz, data.len(), cfg.target_freq_hz)
             }
-            MarkerMode::PeakTrack => argmax_slice(data),
-            MarkerMode::MinTrack => argmin_slice(data),
+            MarkerMode::PeakTrack => argmax_from(data, first_rf),
+            MarkerMode::MinTrack => argmin_from(data, first_rf),
         };
         let freq_hz = bin_to_freq_hz(traces.start_hz, traces.stop_hz, data.len(), bin);
         let level_dbm = data[bin] as f64;
@@ -210,27 +252,28 @@ pub fn find_top_peaks(
         return Vec::new();
     }
 
-    let floor = estimate_noise_floor_dbm(levels_dbm);
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
+    let floor = estimate_noise_floor_dbm(&levels_dbm[first_rf..]);
     let threshold = floor + min_prominence_db;
     let sep = min_separation_bins.max(2);
 
-    // Collect local maxima candidates (including endpoints if dominant).
+    // Collect local maxima candidates across the valid RF passband (>= 100 kHz).
     let mut candidates: Vec<(usize, f64)> = Vec::new();
-    for i in 0..n {
+    for i in first_rf..n {
         let v = levels_dbm[i] as f64;
         if v < threshold {
             continue;
         }
-        let left_ok = i == 0 || v >= (levels_dbm[i - 1] as f64);
+        let left_ok = i == first_rf || v >= (levels_dbm[i - 1] as f64);
         let right_ok = i + 1 == n || v > (levels_dbm[i + 1] as f64);
         if left_ok && right_ok {
             candidates.push((i, v));
         }
     }
 
-    // Fallback to global maximum if trace is flat / below prominence threshold.
+    // Fallback to global RF maximum if trace is flat / below prominence threshold.
     if candidates.is_empty() {
-        let best = argmax_slice(levels_dbm);
+        let best = argmax_from(levels_dbm, first_rf);
         candidates.push((best, levels_dbm[best] as f64));
     }
 
@@ -297,12 +340,13 @@ pub fn measure_harmonics_thd(
 
     let search_window_bins = (n / 60).clamp(2, 12);
 
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
     let f0_bin = match fundamental_hint_hz {
         Some(f) if f >= start_hz && f <= stop_hz => {
             let center = freq_to_nearest_bin(start_hz, stop_hz, n, f);
             local_peak_around(levels_dbm, center, search_window_bins)
         }
-        _ => argmax_slice(levels_dbm),
+        _ => argmax_from(levels_dbm, first_rf),
     };
 
     let f0_hz = bin_to_freq_hz(start_hz, stop_hz, n, f0_bin);
@@ -479,9 +523,17 @@ pub fn measure_occupied_bw(
     let eff_rbw = if rbw_hz > 1.0 { rbw_hz } else { step_hz };
     let bin_norm = (step_hz / eff_rbw).min(1.0).max(1e-6);
 
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
     let weights: Vec<f64> = levels_dbm
         .iter()
-        .map(|&l| dbm_to_watts(l as f64) * bin_norm)
+        .enumerate()
+        .map(|(i, &l)| {
+            if i < first_rf {
+                0.0
+            } else {
+                dbm_to_watts(l as f64) * bin_norm
+            }
+        })
         .collect();
     let total_w: f64 = weights.iter().sum();
     if total_w <= 0.0 {
@@ -555,7 +607,8 @@ pub fn measure_ndb_bandwidth(
     }
 
     let drop = drop_db.abs().max(0.5);
-    let peak_bin = argmax_slice(levels_dbm);
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
+    let peak_bin = argmax_from(levels_dbm, first_rf);
     let peak_dbm = levels_dbm[peak_bin] as f64;
     let target_dbm = peak_dbm - drop;
     let step_hz = ((stop_hz - start_hz) as f64) / ((n - 1) as f64);
@@ -643,9 +696,10 @@ pub fn measure_snr(
     if levels_dbm.is_empty() {
         return None;
     }
-    let peak_bin = argmax_slice(levels_dbm);
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, levels_dbm.len());
+    let peak_bin = argmax_from(levels_dbm, first_rf);
     let peak_dbm = levels_dbm[peak_bin] as f64;
-    let noise_floor_dbm = estimate_noise_floor_dbm(levels_dbm);
+    let noise_floor_dbm = estimate_noise_floor_dbm(&levels_dbm[first_rf..]);
     let noise_density = (rbw_hz > 1.0).then(|| noise_floor_dbm - 10.0 * rbw_hz.log10());
 
     Some(SnrReport {
@@ -790,13 +844,14 @@ pub fn measure_am_depth(
     }
 
     let gate = (n / 100).clamp(1, 5);
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
     let c_bin = match carrier_hint_hz {
         Some(f) if f >= start_hz && f <= stop_hz => local_peak_around(
             levels_dbm,
             freq_to_nearest_bin(start_hz, stop_hz, n, f),
             gate * 2,
         ),
-        _ => argmax_slice(levels_dbm),
+        _ => argmax_from(levels_dbm, first_rf),
     };
     let carrier_hz = bin_to_freq_hz(start_hz, stop_hz, n, c_bin);
     if carrier_hz < start_hz + mod_freq_hz || carrier_hz + mod_freq_hz > stop_hz {
@@ -859,13 +914,14 @@ pub fn measure_phase_noise(
         return None;
     }
 
+    let first_rf = first_valid_rf_bin(start_hz, stop_hz, n);
     let c_bin = match carrier_hint_hz {
         Some(f) if f >= start_hz && f <= stop_hz => local_peak_around(
             levels_dbm,
             freq_to_nearest_bin(start_hz, stop_hz, n, f),
             4,
         ),
-        _ => argmax_slice(levels_dbm),
+        _ => argmax_from(levels_dbm, first_rf),
     };
     let carrier_hz = bin_to_freq_hz(start_hz, stop_hz, n, c_bin);
     let target = (carrier_hz as i128) + (offset_hz as i128);
@@ -906,10 +962,11 @@ pub fn estimate_noise_floor_dbm(levels_dbm: &[f32]) -> f64 {
     sorted[idx] as f64
 }
 
-fn argmax_slice(s: &[f32]) -> usize {
-    let mut best_i = 0;
+fn argmax_from(s: &[f32], start_idx: usize) -> usize {
+    let start = start_idx.min(s.len().saturating_sub(1));
+    let mut best_i = start;
     let mut best_v = f32::NEG_INFINITY;
-    for (i, &v) in s.iter().enumerate() {
+    for (i, &v) in s.iter().enumerate().skip(start) {
         if v > best_v {
             best_v = v;
             best_i = i;
@@ -918,10 +975,11 @@ fn argmax_slice(s: &[f32]) -> usize {
     best_i
 }
 
-fn argmin_slice(s: &[f32]) -> usize {
-    let mut best_i = 0;
+fn argmin_from(s: &[f32], start_idx: usize) -> usize {
+    let start = start_idx.min(s.len().saturating_sub(1));
+    let mut best_i = start;
     let mut best_v = f32::INFINITY;
-    for (i, &v) in s.iter().enumerate() {
+    for (i, &v) in s.iter().enumerate().skip(start) {
         if v < best_v {
             best_v = v;
             best_i = i;
@@ -1027,5 +1085,26 @@ mod tests {
         am_trace[51] = -32.0412;
         let am = measure_am_depth(0, 100_000_000, &am_trace, Some(50_000_000), 1_000_000).unwrap();
         assert!((am.depth_percent - 50.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn ignores_zero_hz_lo_feedthrough_spur_below_100_khz() {
+        // Simulates a 0 .. 127 MHz 450-point sweep where bin 0 (0 Hz) has a +66 dBm LO zero spike
+        // and a real -32 dBm 20m signal sits at bin 50.
+        let mut trace = vec![-105.0_f32; 450];
+        trace[0] = 66.03;
+        trace[50] = -32.5;
+
+        let (peak_idx, peak_dbm, min_dbm) =
+            rf_peak_and_floor(0, 127_035_000, &trace).unwrap();
+        assert_eq!(peak_idx, 50);
+        assert!((peak_dbm - (-32.5)).abs() < 1e-4);
+        assert!((min_dbm - (-105.0)).abs() < 1e-4);
+
+        let peaks = find_top_peaks(0, 127_035_000, &trace, 4, 3, 6.0);
+        assert_eq!(peaks[0].bin_index, 50);
+
+        let snr = measure_snr(0, 127_035_000, &trace, 10_000.0).unwrap();
+        assert!((snr.peak_dbm - (-32.5)).abs() < 1e-4);
     }
 }

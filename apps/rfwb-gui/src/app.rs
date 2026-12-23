@@ -12,8 +12,8 @@ use egui_plot::{
 use rfwb_proto::analysis::{
     evaluate_markers, find_top_peaks, measure_am_depth, measure_channel_power,
     measure_harmonics_thd, measure_ndb_bandwidth, measure_occupied_bw, measure_oip3,
-    measure_phase_noise, measure_snr, EvaluatedMarker, MarkerConfig, MarkerMode,
-    MarkerTraceSource, TraceSet, MAX_MARKERS,
+    measure_phase_noise, measure_snr, rf_peak_and_floor, EvaluatedMarker, MarkerConfig,
+    MarkerMode, MarkerTraceSource, TraceSet, MAX_MARKERS,
 };
 use rfwb_proto::bmp::{decode_bmp_to_rgba8, encode_rgb888_to_bmp};
 use rfwb_proto::freq::{format_freq_compact, format_freq_hz, parse_freq_hz};
@@ -1373,18 +1373,13 @@ impl RfWorkbenchApp {
                 self.display_unit
             };
 
-            let mut peak_idx = 0usize;
-            let mut peak_dbm = f32::NEG_INFINITY;
-            let mut floor_dbm = f32::INFINITY;
-            for (i, &v) in self.live_levels.iter().enumerate() {
-                if v > peak_dbm {
-                    peak_dbm = v;
-                    peak_idx = i;
-                }
-                if v < floor_dbm {
-                    floor_dbm = v;
-                }
-            }
+            // Compute RF Peak & Min while ignoring `< 100 kHz` 0 Hz LO feedthrough bins.
+            let (peak_idx, peak_dbm, floor_dbm) = rf_peak_and_floor(
+                self.live_start_hz,
+                self.live_stop_hz,
+                &self.live_levels,
+            )
+            .unwrap_or((0, f32::NEG_INFINITY, f32::INFINITY));
 
             let freq_mhz_at = |i: usize| -> f64 {
                 if n <= 1 {

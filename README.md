@@ -8,6 +8,19 @@ Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic N
 
 ---
 
+## Screenshots
+
+### Live Spectrum Analyzer, Multi-Markers (`M1`–`M8`), Automated Measurements & Waterfall
+![Spectrum Analyzer & Waterfall](docs/screenshots/spectrum-waterfall.png)
+
+### RF Signal Generator & CAL Output (with Safety Interlock Banner)
+![Signal Generator & CAL](docs/screenshots/signal-generator.png)
+
+### TinySA Ultra MicroSD Card Browser & Native 16-bit Screenshot Preview
+![MicroSD Storage Browser](docs/screenshots/microsd-storage.png)
+
+---
+
 ## Architecture
 
 ```text
