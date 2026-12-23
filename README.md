@@ -1,5 +1,7 @@
 # RF Workbench (`rf-workbench`)
 
+[![License: MPL 2.0](https://img.shields.io/badge/License-MPL_2.0-brightgreen.svg)](https://opensource.org/licenses/MPL-2.0)
+
 Modular Amateur Radio & RF instrument control suite (starting with **TinySA Ultra / Basic**, designed to expand to **NanoVNA** and other bench gear) built in **Rust** around **nanomsg NNG** and **Thin-Envelope Protobuf** framing.
 
 Because `rfwbd` owns the USB CDC-ACM serial link and exposes language-agnostic NNG sockets (`REQ/REP` + `PUB/SUB`), you can control instruments and subscribe to live RF sweeps simultaneously from the native Rust GUI (`rfwb-gui`), the CLI (`rfwb`), or external Python/C++/Go scripts.
@@ -129,3 +131,9 @@ cargo run -p rfwb-cli -- tinysa cal off
 cargo run -p rfwb-cli -- sd ls
 cargo run -p rfwb-cli -- sd pull 145_2_TYT.bmp ./145_2_TYT.bmp
 ```
+
+---
+
+## License
+
+This project is licensed under the **Mozilla Public License 2.0 (`MPL-2.0`)** — see [`LICENSE`](LICENSE) for details.

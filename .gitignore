@@ -6,6 +6,8 @@
 *.bmp
 *.csv
 *.bin
+*.swp
+*~
 .DS_Store
 .idea/
 .vscode/
